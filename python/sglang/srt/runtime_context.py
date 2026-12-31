@@ -12,6 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+
+# ============================================================
+# 【这个文件管什么】每个进程的全局配置：publish() 装进来，get_xxx() 读出去。
+# 【在全局的位置】各进程启动时 publish 一次，之后几乎所有代码都从这里读配置
+# 【对照 nano-vllm】对应 Config 数据类，但不用层层传参。
+# 【建议阅读顺序】publish → get_schedule() 等读取函数
+# 【第一遍可跳过】其余大部分内容（override、record 模式、流与缓冲区管理）
+# ============================================================
 """Process-wide configuration, parallel state, flags, and resources.
 
 ``get_server_args()`` retains the raw input for diagnostics. Namespace
@@ -1505,6 +1513,27 @@ def _dump_recorded_namespace_reads() -> None:
         )
 
 
+# 【干什么】把最终配置安装到本进程，之后任何地方都能用 get_schedule() 等读取。
+# 【何时被调用】每个进程启动时各调用一次：role 分别是 tokenizer、scheduler、detokenizer。
+# 【输入 / 输出】ranks 只有调度器进程需要，说明"我是第几份切片、用哪张卡"。
+# 【副作用】覆盖本进程的全局配置。
+#
+# [图] 一个参数从命令行到被使用：
+#
+#   --chunked-prefill-size (not given)
+#         |
+#         v
+#   ServerArgs            chunked_prefill_size = None      raw user input
+#         | resolve_once(): fill defaults by GPU memory, model, ...
+#         v
+#   publish()             chunked_prefill_size = 8192      (example)
+#         |
+#         v
+#   get_schedule().chunked_prefill_size
+#
+# [对照 nano-vllm] 对应 Config 数据类。
+#   区别：nano-vllm 把 config 对象一层层传下去；这里放成进程内的全局配置，随处可读。
+# [坑] 想知道参数的真实值，要看 get_xxx()，不要看 get_server_args()，后者是用户原始输入。
 def publish(
     server_args,
     *,

@@ -11,6 +11,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+
+# ============================================================
+# 【这个文件管什么】进程之间传递的所有消息长什么样。只有数据，几乎没有逻辑。
+# 【在全局的位置】TokenizerManager、Scheduler、DetokenizerManager 都从这里取消息类型。
+# 【对照 nano-vllm】没有对应物。nano-vllm 多卡时传的是"方法名 + 参数"。
+# 【建议阅读顺序】不必通读，先认识一条请求会用到的这几个：
+#
+#   GenerateReqInput          用户 → TokenizerManager      文本
+#   TokenizedGenerateReqInput TokenizerManager → Scheduler token id
+#   BatchTokenIDOutput        Scheduler → Detokenizer      新 token id
+#   BatchStrOutput            Detokenizer → TokenizerManager  新文本
+#   AbortReq                  TokenizerManager → Scheduler 取消请求
+#
+# 【第一遍可跳过】其余都是控制命令（清缓存、换权重、LoRA、性能分析……）
+# ============================================================
 """
 The definition of objects transferred between different
 processes (TokenizerManager, DetokenizerManager, Scheduler).
@@ -216,6 +231,14 @@ def _check_mm_routing_labels(labels, field_name: str, input_count: int) -> None:
             )
 
 
+# 【一句话】用户的原始请求，还没分词。
+# 【谁创建，活多久】HTTP 服务或 Engine.generate 创建，只在主进程里使用。
+# 【关键字段】
+#   rid              请求的唯一编号，整条链路都靠它认人；不填会自动生成
+#   text / input_ids 二选一：给文本，或直接给 token id
+#   sampling_params  温度、最大长度等
+#   stream           是否流式返回
+# [坑] 一个对象既可以是单条请求，也可以是一批（各字段变成列表），用 is_single 区分。
 @dataclass
 class GenerateReqInput:
     # Request ID(s). If omitted, generated during normalization. For batch
@@ -1197,6 +1220,11 @@ class GenerateReqInput:
         return sub
 
 
+# 【一句话】分好词的单条请求。Scheduler 收到后，据此创建内部的 Req。
+# 【谁创建，活多久】TokenizerManager._tokenize_one_request 创建，
+#   Scheduler 据此建好 Req 之后就用不到了。
+# 【关键字段】input_ids、sampling_params、stream，以及基类里的 rid
+# [对照 nano-vllm] 相当于创建 Sequence 时传入的参数。
 class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     input_text: Optional[Union[str, List[Union[str, List[str]]]]]
     # The input token ids
@@ -1821,6 +1849,17 @@ def build_flat_top_logprobs_arrays(
     return val_arr, idx_arr, null_prefix
 
 
+# 【一句话】调度器某一步的输出：一批请求各自新生成的 token id。
+# 【谁创建，活多久】Scheduler 的 output_streamer 创建，发给 Detokenizer，用完即弃。
+# 【关键字段】各列表按"行"对齐，第 i 行都属于第 i 个请求
+#   rids              （基类）每行是哪个请求
+#   finished_reasons  None 表示还没结束
+# [例] 两个请求，A 新增 2 个 token，B 新增 1 个。拼平存放，省去嵌套列表的开销：
+#        rids               = ["A", "B"]
+#        output_ids_flat    = [11, 12, 21]
+#        output_ids_offsets = [0, 2, 3]      → A 取 [0:2]，B 取 [2:3]
+# [坑] 只有新增部分，不是全部输出。不是每生成一个 token 就发：
+#      非流式请求隔很多步才发一次。
 class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # http_worker_ipcs: by row, the route the row carries, else None to use its
     # stored DetokenizeHeader's. Every row carries one under OutputSink.TOKENIZER,
@@ -1927,6 +1966,9 @@ class DetokenizeReleaseReq(BaseReq, kw_only=True):
     stream; sent on the output socket, so it follows the request's last row."""
 
 
+# 【一句话】BatchTokenIDOutput 加上解码后的文本。
+# 【关键字段】output_strs[i] 是第 i 个请求新增的文本，可能是空字符串
+#   （例如一个汉字只到了一半）。其余字段大多原样照抄。
 class BatchStrOutput(BaseBatchReq, kw_only=True):
     # The finish reason
     finished_reasons: List[Optional[FinishReasonDict]]
@@ -2525,6 +2567,9 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
     safe_to_restore: bool = False
 
 
+# 【一句话】取消请求。用户断开连接、超时，都会产生它。
+# [坑] matches 用的是前缀匹配：rid="abc" 会同时取消 "abc" 和 "abc_1"。
+#      这样取消一批请求只需发一条；但自定义 rid 时，不要让一个成为另一个的前缀。
 class AbortReq(BaseReq, kw_only=True):
     # Whether to abort all requests
     abort_all: bool = False
