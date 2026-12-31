@@ -13,6 +13,18 @@
 # limitations under the License.
 # ======================================================================="""A scheduler that manages a tensor parallel GPU worker."""
 
+# ============================================================
+# 【这个文件管什么】调度器：每一步决定跑哪些请求、调用模型、处理结果。
+# 【在全局的位置】TokenizerManager → Scheduler → TpModelWorker（跑模型）
+#                                              → DetokenizerManager（发结果）
+# 【对照 nano-vllm】对应 Scheduler + LLMEngine.step()。
+#   最大的不同：它是一个常驻进程，每张 GPU 一个，自己循环，不由外部一步步驱动。
+# 【建议阅读顺序】
+#   阶段 1：run_scheduler_process → _dispatch_event_loop_once（都在文件末尾）
+#   阶段 2：Scheduler.event_loop_normal → get_next_batch_to_run
+# 【第一遍可跳过】PD 分离、PP、dLLM、MLX、LoRA 管理、在线换权重等处理函数
+# ============================================================
+
 import dataclasses
 import faulthandler
 import logging
@@ -7070,6 +7082,9 @@ class Scheduler(
         pass
 
 
+# 【干什么】进入主循环。普通情况直接转到 _dispatch_event_loop_once。
+# [略过] enable_pd_role_switch：允许运行中切换 prefill / decode 角色，
+#        所以外面要再包一层。
 def dispatch_event_loop(scheduler: Scheduler):
     if scheduler.server_args.enable_pd_role_switch:
         return role_switch.run_event_loop_supervisor(
@@ -7079,11 +7094,29 @@ def dispatch_event_loop(scheduler: Scheduler):
     return _dispatch_event_loop_once(scheduler)
 
 
+# 【干什么】按运行模式，选一个主循环跑进去。
+# 【何时被调用】模型加载完，Scheduler.run_event_loop 调用一次。
+# 【副作用】不返回：选中的循环会一直转，直到服务关闭。
+#
+# [图] 选哪个循环（普通部署只看第一行）：
+#
+#   mode             pp_size > 1      overlap on (default)     overlap off
+#   ---------------  ---------------  -----------------------  -----------------
+#   NULL             event_loop_pp    event_loop_overlap       event_loop_normal
+#   PREFILL          ..._pp_disagg_   ..._overlap_disagg_      ..._normal_disagg_
+#   DECODE           ..._pp_disagg_   ..._overlap_disagg_      ..._normal_disagg_
+#
+#   NULL = prefill 和 decode 在同一个进程里做；PREFILL / DECODE = PD 分离的两端
+#
+# [坑] 默认跑的是 event_loop_overlap，不是 event_loop_normal。
+#      在 normal 里加日志却没有输出，多半是这个原因。
 def _dispatch_event_loop_once(scheduler: Scheduler):
+    # 两个开关先复位，由选中的循环按需要打开。
     # A PD role switch can select a different loop on the same scheduler.
     scheduler.enable_continuous_input_polling = False
     scheduler.enable_skip_finishing_decode = False
     disaggregation_mode: DisaggregationMode = scheduler.disaggregation_mode
+    # 普通部署。先判断 PP：流水线并行有自己的循环，同时管理多个在途的批次。
     if disaggregation_mode == DisaggregationMode.NULL:
         if get_parallel().pp_size > 1:
             scheduler.event_loop_pp()
@@ -7093,6 +7126,7 @@ def _dispatch_event_loop_once(scheduler: Scheduler):
             scheduler.event_loop_overlap()
         else:
             scheduler.event_loop_normal()
+    # [略过] PD 分离，阶段 12 再看。
     elif disaggregation_mode == DisaggregationMode.PREFILL:
         if get_parallel().pp_size > 1:
             scheduler.event_loop_pp_disagg_prefill()
@@ -7109,6 +7143,7 @@ def _dispatch_event_loop_once(scheduler: Scheduler):
             scheduler.event_loop_normal_disagg_decode()
 
 
+# 【干什么】确定自己是第几份 DP 副本。没开 DP 时返回 None。
 def resolve_spawn_dp_rank(dp_rank: Optional[int]) -> Optional[int]:
     """Resolve the launcher DP rank, falling back to ``SGLANG_DP_RANK``."""
     if dp_rank is None and "SGLANG_DP_RANK" in os.environ:
@@ -7116,6 +7151,9 @@ def resolve_spawn_dp_rank(dp_rank: Optional[int]) -> Optional[int]:
     return dp_rank
 
 
+# 【干什么】进程级的杂事：进程名、日志前缀、绑 CPU 核。
+# 看日志时，每行开头的 "DP0 TP1" 之类的前缀就是这里拼出来的，用来区分是哪张卡。
+# [坑] kill_itself_when_parent_died：父进程死了自己也退出，否则会留下占着显存的孤儿进程。
 def configure_scheduler_process(
     server_args: ServerArgs,
     gpu_id: int,
@@ -7171,6 +7209,23 @@ def configure_scheduler_process(
             numa_bind_to_node(numa_node)
 
 
+# 【干什么】Scheduler 子进程的入口函数。
+# 【何时被调用】engine.py 的 _launch_scheduler_processes 为每张卡启动一个进程，
+#   进程一启动就执行它。
+# 【输入 / 输出】gpu_id / tp_rank / pp_rank 说明"我是哪张卡、第几份切片"；
+#   pipe_writer 用来向父进程汇报"我好了"。
+# 【副作用】加载模型、占用显存；一直运行到服务关闭。
+#
+# [图]
+#   publish config --> Scheduler(...)  --> pipe_writer.send("ready")
+#                      load weights                 |
+#                      allocate KV pool             v
+#                      capture CUDA graphs    run_event_loop()  (never returns
+#                                                                until shutdown)
+#
+# [对照 nano-vllm] 相当于 ModelRunner 子进程的入口。
+#   区别：nano-vllm 的子进程进入 loop() 后等 rank 0 从共享内存发指令；
+#   这里进入的是完整的调度循环。
 def run_scheduler_process(
     server_args: ServerArgs,
     port_args: PortArgs,
@@ -7183,6 +7238,8 @@ def run_scheduler_process(
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
 ):
+    # 第 1 段：在本进程里建立配置。
+    # 父进程 publish 过的内容带不过来，必须重新做一遍，并补上"我是哪个 rank"。
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
     dp_rank = resolve_spawn_dp_rank(dp_rank)
@@ -7197,6 +7254,7 @@ def run_scheduler_process(
             gpu_id=gpu_id,
         ),
     )
+    # 第 2 段：进程名、日志前缀等杂事。
     configure_scheduler_process(
         server_args,
         gpu_id,
@@ -7206,6 +7264,7 @@ def run_scheduler_process(
     )
     parent_process = psutil.Process().parent()
 
+    # [略过] 链路追踪，默认不开。
     # Set up tracing
     if get_observability().enable_trace:
         process_tracing_init(
@@ -7220,18 +7279,24 @@ def run_scheduler_process(
             thread_label = "Decode Scheduler"
         trace_set_thread_info(thread_label, tp_rank, dp_rank, pp_rank)
 
+    # 第 3 段：建调度器 → 汇报就绪 → 进入循环。
     # Create a scheduler and run the event loop
     scheduler = None
     hit_exception = False
     try:
+        # 最慢的一步：加载权重、开辟 KV 池、录制 CUDA graph 都在这里面。
         scheduler = Scheduler(server_args, port_args)
 
+        # [并发] 父进程正在 _wait_for_scheduler_ready 里等这条消息。
+        #        必须在进入循环之前发，因为循环不会返回。
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())
 
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
 
+    # 第 4 段：崩溃处理。
+    # 一张卡出错，其他卡会卡在多卡通信里等它，所以要通知父进程把整组进程都关掉。
     except Exception:
         logger.error(f"Scheduler hit an exception: {traceback.format_exc()}")
         hit_exception = True
@@ -7246,6 +7311,7 @@ def run_scheduler_process(
             except Exception:
                 pass
     finally:
+        # 第 5 段：退出前的清理。正常退出和崩溃都会走到。
         if scheduler is not None:
             # FPM has a background ZMQ publisher thread that needs explicit
             # teardown to flush queued metrics and close the socket cleanly.
