@@ -109,28 +109,43 @@ else:
 logger = logging.getLogger(__name__)
 
 
+# 【一句话】跨进程传递的单条消息的基类。
+# 怎么读：tag=True 会在数据里写上类型名，对方才知道还原成哪个类；
+# array_like=True 只按顺序存值、不存字段名，数据更小。
+# [坑] 因为按顺序存，新字段只能加在末尾，否则新旧版本对不上。
 class BaseReq(msgspec.Struct, tag=True, kw_only=True, array_like=True):
     """Base for single-request IPC payloads."""
 
+    # 请求编号。发送和返回都靠它对应。
     rid: Optional[str] = None
+    # [略过] 多个分词进程时，结果该送回哪一个；只有一个时是 None。
     http_worker_ipc: Optional[str] = None
 
+    # [略过] 让 FastAPI 能识别这种类，用来检查 HTTP 请求的格式。
     @classmethod
+    # 由 pydantic 自动调用。
     def __get_pydantic_core_schema__(cls, source, handler):
+        # 返回格式说明。
         return msgspec_struct_pydantic_core_schema(cls, handler)
 
 
+# 【一句话】一批消息的基类。与 BaseReq 的区别：编号是一个列表。
 class BaseBatchReq(msgspec.Struct, tag=True, kw_only=True, array_like=True):
     """Base for batched IPC payloads."""
 
+    # 这一批里每个请求的编号。
     rids: Optional[List[str]] = None
+    # [略过] 每个请求的结果该送回哪个分词进程。
     # Used by batch messages whose items are parallel arrays, such as scheduler
     # outputs. Tokenized input batches store routing on batch[i].http_worker_ipc
     # because the scheduler unpacks them into single-request handlers.
     http_worker_ipcs: Optional[List[Optional[str]]] = None
 
+    # [略过] 与上面相同，供 FastAPI 使用。
     @classmethod
+    # 由 pydantic 自动调用。
     def __get_pydantic_core_schema__(cls, source, handler):
+        # 返回格式说明。
         return msgspec_struct_pydantic_core_schema(cls, handler)
 
 
@@ -241,22 +256,28 @@ def _check_mm_routing_labels(labels, field_name: str, input_count: int) -> None:
 # [坑] 一个对象既可以是单条请求，也可以是一批（各字段变成列表），用 is_single 区分。
 @dataclass
 class GenerateReqInput:
+    # 请求编号。不填会自动生成；一批请求可以只给一个，会自动加上 _0、_1 等后缀。
     # Request ID(s). If omitted, generated during normalization. For batch
     # requests, a string is expanded to per-item IDs using it as a prefix.
     rid: Optional[Union[str, List[str]]] = field(default=None, kw_only=True)
+    # 同一个会话的多次请求可以用相同的编号。它只是标记，不改变 prompt。
     # Stable identity shared by requests in the same session. Unlike
     # session_params, this does not alter or reconstruct the prompt.
     session_id: Optional[str] = field(default=None, kw_only=True)
+    # prompt 文本。一条是字符串，一批是列表。
     # The input prompt. It can be a single prompt or a batch of prompts.
     text: Optional[Union[List[str], str]] = None
+    # 直接给 token id，可以省去分词。给了 text 时一般不用它。
     # The token ids for text.
     # Use C-loop validator to replace Pydantic per-element type check for efficiency.
     input_ids: Annotated[
         Optional[Union[List[List[int]], List[int]]],
         PlainValidator(validate_optional_list_i64_1d_2d),
     ] = None
+    # [略过] 直接给输入向量，跳过词嵌入那一步。
     # The embeddings for input_ids; one can specify either text or input_ids or input_embeds.
     input_embeds: Optional[Union[List[List[List[float]]], List[List[float]]]] = None
+    # 图片，可以是文件名、网址或 base64。
     # The image input. It can be an image instance, file name, URL, or base64 encoded string.
     # Can be formatted as:
     # - Single image for a single request
@@ -264,10 +285,13 @@ class GenerateReqInput:
     # - List of lists of images (multiple images per request)
     # See also python/sglang/srt/utils.py:load_image for more details.
     image_data: Optional[MultimodalDataInputFormat] = None
+    # 视频，格式同上。
     # The video input. Like image data, it can be a file name, a url, or base64 encoded string.
     video_data: Optional[MultimodalDataInputFormat] = None
+    # 音频，格式同上。
     # The audio input. Like image data, it can be a file name, a url, or base64 encoded string.
     audio_data: Optional[MultimodalDataInputFormat] = None
+    # [略过] 用户自己算好的图片哈希，只当作路由提示。
     # Optional per-image hashes the caller has already computed (hex strings).
     # Single request: one hash per image. Batch request: either one hash per
     # request when each request has one image, or one list of hashes per request.
@@ -275,6 +299,7 @@ class GenerateReqInput:
     # actual content, shape, dtype, and processor configuration independently;
     # identical caller hashes cannot authorize sharing between different media.
     mm_hashes: Optional[Union[List[str], List[List[str]]]] = None
+    # [略过] 给外部调度系统看的标签，不影响推理。
     # Optional caller routing labels, one opaque string per media input: the
     # image_data labels first, then video_data, then audio_data, each in input
     # order. The count must equal the request's media inputs. An empty string
@@ -288,162 +313,227 @@ class GenerateReqInput:
     # format report them back as `mm_routing_spans` on BlockStored; other
     # formats ignore them.
     mm_routing_labels: Optional[Union[List[str], List[List[str]]]] = None
+    # [略过] 用来核对收到的图片内容对不对。
     # Optional `sha256:<64-hex>` identities verified against original media
     # contents. They do not replace the embedding/prefix-cache identity.
     mm_content_hashes: Optional[
         Union[List[Optional[str]], List[List[Optional[str]]]]
     ] = None
+    # [略过] 是否同时处理视频里的声音。
     # Whether to extract and process audio from video inputs.
     use_audio_in_video: bool = False
+    # [略过] 处理视频的选项。
     # Optional request-scoped video processor configuration.
     video_config: Optional[Dict[str, Any]] = None
+    # 采样参数：temperature、top_p、max_new_tokens 等。
+    # 相当于 nano-vllm 的 SamplingParams。
     # The sampling_params. See descriptions below.
     sampling_params: Optional[Union[List[Dict[str, Any]], Dict[str, Any]]] = None
+    # [略过] 文本水印的设置。
     watermark: Any = None
+    # 是否返回每个 token 的对数概率。
     # Whether to return logprobs.
     return_logprob: Optional[Union[List[bool], bool]] = None
+    # 从 prompt 的第几个 token 开始返回。-1 表示只返回生成部分。
     # If return logprobs, the start location in the prompt for returning logprobs.
     # By default, this value is "-1", which means it will only return logprobs for output tokens.
     logprob_start_len: Optional[Union[List[int], int]] = None
+    # 每个位置返回概率最高的前几个 token。
     # If return logprobs, the number of top logprobs to return at each position.
     top_logprobs_num: Optional[Union[List[int], int]] = None
+    # 额外想看哪几个 token 的概率，例如 "是" 和 "否"。
     # If return logprobs, the token ids to return logprob for.
     token_ids_logprob: Optional[Union[List[List[int]], List[int]]] = None
+    # [略过] 是否返回每一步有哪些候选 token（经过 top_p 等筛选后剩下的）。
     # Whether to return each output token's sampling support and behavior logprob.
     return_sampling_mask: Optional[Union[List[bool], bool]] = None
+    # [略过] 只返回选中的 token 的概率，还是返回全部候选的概率。
     # Return either the selected token's behavior logprob or behavior logprobs for
     # the full sampling support. When omitted, selected mode is used if
     # return_sampling_mask is enabled.
     sampling_logprobs_mode: Optional[
         Union[List[Optional[SamplingLogprobsMode]], SamplingLogprobsMode]
     ] = None
+    # 返回 logprob 时，是否同时带上 token 的文字。
     # Whether to detokenize tokens in text in the returned logprobs.
     return_text_in_logprobs: bool = False
+    # [略过] prompt 部分用压平的数组返回，数据量大时更快。
     # Return prompt top logprobs as flat arrays plus shape metadata instead of
     # the nested per-position [logprob, token_id, text] lists.
     return_flat_raw_top_logprobs: bool = False
+    # [略过] 生成部分也用压平的数组返回，只在结束时给。
     # Return output top logprobs the same way, on the finished response only.
     return_flat_raw_output_top_logprobs: bool = False
+    # [略过] 把上面的数组转成 base64 文本。
     # Base64-encode the flat arrays. Requires one of the two flags above.
     return_flat_raw_top_logprobs_b64: bool = False
+    # [略过] 候选 token 也用压平的数组返回。
     # Return output sampling masks as flat arrays plus row lengths instead of the
     # nested per-token lists, on the finished response only. Requires
     # return_sampling_mask.
     return_flat_raw_sampling_mask: bool = False
+    # [略过] 同样转成 base64 文本。
     # Base64-encode those arrays. Requires return_flat_raw_sampling_mask.
     return_flat_raw_sampling_mask_b64: bool = False
+    # 是否流式返回：True = 边生成边返回，False = 全部生成完再返回。
     # Whether to stream output.
     stream: bool = False
+    # 是否计入指标。健康检查的请求会设成 False。
     # Whether to log metrics for this request (e.g. health_generate calls do not log metrics)
     log_metrics: bool = True
+    # [略过] 是否返回模型内部的隐藏状态。
     # Whether to return hidden states
     return_hidden_states: Union[
         List[ReturnHiddenStatesMode], ReturnHiddenStatesMode
     ] = False
+    # [略过] 是否返回每个 token 走了哪些 MoE 专家。
     # Whether to return captured routed experts
     return_routed_experts: bool = False
+    # [略过] 从第几个 token 开始返回。
     # Absolute start position for returned routings; response covers
     # `[routed_experts_start_len, seqlen - 1)`. Must be in [0, prompt_tokens].
     # 0 = full sequence.
     routed_experts_start_len: int = 0
+    # [略过] 是否返回稀疏注意力选中的位置。
     return_indexer_topk: bool = False
 
+    # [略过] 输入的类型：单图、多图或视频。
     # The modalities of the image data [image, multi-images, video]
     modalities: Optional[List[str]] = None
+    # [略过] 多轮对话的参数，用于接着上一次的内容继续生成。
     # Session info for continual prompting
     session_params: Optional[Dict[str, Any]] = None
 
+    # 用哪个 LoRA。不用就是 None。
     # The path to the LoRA adaptors
     lora_path: Optional[Union[List[Optional[str]], str]] = None
+    # LoRA 的内部编号，由分词管理器填写，用户不用管。
     # The uid of LoRA adaptors, should be initialized by tokenizer manager
     lora_id: Optional[Union[List[Optional[str]], str]] = None
 
+    # [略过] 自定义函数，可以在采样前修改 logits。
     # Custom logit processor for advanced sampling control. Must be a serialized instance
     # of `CustomLogitProcessor` in python/sglang/srt/sampling/custom_logit_processor.py
     # Use the processor's `to_str()` method to generate the serialized string.
     custom_logit_processor: Optional[Union[List[Optional[str]], str]] = None
+    # [略过] 把某些位置的词向量换成指定的内容。
     # Embedding overrides to place at specific token positions.
     # Runtime type: Optional[Union[PositionalEmbeds, List[Optional[PositionalEmbeds]]]]
     # Typed as Any to avoid Pydantic/FastAPI schema errors (PositionalEmbeds contains torch.Tensor).
     positional_embed_overrides: Any = None
 
+    # [略过] 以下五项用于 PD 分离（阶段 13）。prefill 端的地址。
     # For disaggregated inference
     bootstrap_host: Optional[Union[List[Optional[str]], str]] = None
+    # [略过] prefill 端的端口。
     bootstrap_port: Optional[Union[List[Optional[int]], int]] = None
+    # [略过] 配对编号，两端靠它认出是同一个请求。
     bootstrap_room: Optional[Union[List[Optional[int]], int]] = None
+    # [略过] 配对用的 key。
     bootstrap_pair_key: Optional[Union[List[Optional[str]], str]] = None
+    # [略过] decode 端用几张卡做张量并行。
     decode_tp_size: Optional[Union[List[Optional[int]], int]] = None
 
+    # 指定由哪一份 DP 副本处理。不指定就自动分配。
     # For DP routing — external router assigns a specific DP worker
     routed_dp_rank: Optional[int] = None
+    # [略过] 告诉 decode 端，KV 缓存在 prefill 端的哪一份副本上。
     # For PD disagg — hint telling decode which prefill DP worker has the KV cache
     disagg_prefill_dp_rank: Optional[int] = None
+    # 按 key 调度时用，默认的调度策略不看它。
     # Routing key for routing-key schedule policy
     routing_key: Optional[str] = None
+    # 对话编号，只用于跟踪。
     # Conversation id used for tracking requests
     conversation_id: Optional[str] = None
+    # [略过] 多个分词进程时，结果该送回哪一个。由内部填写。
     # Internal IPC endpoint of the HTTP/tokenizer worker that owns this request.
     # Used to route outputs back in multi-tokenizer mode.
     http_worker_ipc: Optional[str] = field(default=None, kw_only=True)
 
+    # 是否为后台任务。后台任务不会因为用户断开连接而取消。
     # For background responses (OpenAI responses API)
     background: bool = False
+    # 是否需要先思考再回答，只对支持思考的模型有用。
     # Require reasoning for the request (hybrid reasoning model only)
     require_reasoning: bool = False
+    # 最多用多少个 token 来思考。
     # Per-request thinking budget. Requires strict thinking so the runtime can
     # enforce the limit rather than silently treating it as metadata.
     max_thinking_tokens: Optional[int] = None
 
+    # 优先级，开启优先级调度后才有用。
     # Priority for the request
     priority: Optional[int] = None
+    # 额外的缓存 key。key 不同的请求，即使 prompt 相同也不共用前缀缓存。
     # Extra cache key for caller-defined request classification.
     extra_key: Optional[Union[List[str], str]] = None
 
+    # 禁止把这个请求的内容写进日志，用于保护隐私。
     # Whether to disallow logging for this request (e.g. due to ZDR)
     no_logs: bool = False
+    # 给指标加上自定义标签。
     # For custom metric labels
     custom_labels: Optional[Dict[str, str]] = None
 
+    # [略过] 内部使用，生成图片时返回字节。
     # (Internal) Whether to return bytes for image generation
     return_bytes: bool = False
+    # [略过] 是否返回熵（模型有多不确定）。
     # Whether to return entropy
     return_entropy: bool = False
+    # 是否返回 prompt 的 token id。
     # Whether to return prompt token IDs without computing logprobs
     return_prompt_token_ids: bool = False
 
+    # [略过] 链路追踪用的外部信息。
     # Propagates trace context via Engine.generate/async_generate
     external_trace_header: Optional[Dict[str, Any]] = None
+    # 收到请求的时间，不填就用当前时间。
     received_time: Optional[float] = None
 
+    # [略过] 以下三项用于编码器分离部署。是否要等编码好的图像特征。
     # For EPD-disaggregated inference
     need_wait_for_mm_inputs: Optional[bool] = None
+    # [略过] 每个编码器分到多少张图片。
     num_items_assigned: Optional[Dict[Modality, List[int]]] = None
+    # [略过] 有哪些编码器。
     # Snapshot of encoder URLs at the time tokenizer-side computed
     # ``num_items_assigned``.
     encoder_urls: Optional[List[str]] = None
 
+    # [略过] 以下四项控制图片切块。最多切几块。
     # Multimodal tiling controls (extensions)
     max_dynamic_patch: Optional[int] = None
+    # [略过] 最少切几块。
     min_dynamic_patch: Optional[int] = None
+    # [略过] 图片最多切几块。
     image_max_dynamic_patch: Optional[int] = None
+    # [略过] 视频最多切几块。
     video_max_dynamic_patch: Optional[int] = None
 
+    # [略过] 只有 Unlimited-OCR 模型才用。
     # For Unlimited-OCR
     images_config: Optional[dict] = None
+    # [略过] 传给多模态处理器的额外参数。
     mm_processor_kwargs: Optional[dict] = None
 
+    # [略过] 一次给多个条目打分时，条目之间的分隔位置。
     # Pre-computed delimiter indices for multi-item scoring.
     # Batch-level: List[List[int]] (one per request). After __getitem__: List[int].
     multi_item_delimiter_indices: Optional[Union[List[List[int]], List[int]]] = None
 
+    # [略过] 从哪些 token 的位置读取打分结果。
     # Token positions for setwise pooling readout (CausalLM: label-token logprobs
     # are read AT these positions instead of the last token).
     # Batch-level: List[List[int]] (one per request). After __getitem__: List[int].
     token_indices_to_pool: Optional[Union[List[List[int]], List[int]]] = None
 
+    # 缓存隔离标记。标记不同的请求不共用前缀缓存，可以防止不同用户之间互相影响。
     # Cache namespace used to isolate otherwise-identical prefixes.
     cache_salt: Optional[Union[List[str], str]] = None
 
+    # [略过] 外部调度系统给 KV 缓存的提示。
     # Versioned KV-hint envelope, set by a trusted orchestrator after worker
     # selection and never by an application client. Passed through untouched to
     # the HiCache storage backends, each of which reads only the action types it
@@ -454,46 +544,79 @@ class GenerateReqInput:
         Union[List[Optional[Union[Dict, KvHintsEnvelope]]], Dict, KvHintsEnvelope]
     ] = None
 
+    # 【干什么】重新生成请求编号，例如重试时避免与旧请求冲突。
     def regenerate_rid(self):
         """Generate a new request ID and return it."""
+        # 一批请求，
         if isinstance(self.rid, list):
+            # 每个都生成一个新的随机编号。
             self.rid = [uuid.uuid4().hex for _ in range(len(self.rid))]
+        # 单条请求，
         else:
+            # 生成一个随机编号，是 32 个字符的十六进制串。
             self.rid = uuid.uuid4().hex
+        # 返回新编号。
         return self.rid
 
+    # 【干什么】检查同一批里有没有重复的编号。
     def _validate_rid_uniqueness(self):
         """Validate that request IDs within a batch are unique."""
+        # 是列表，并且去重后变短了，说明有重复。
         if isinstance(self.rid, list) and len(set(self.rid)) != len(self.rid):
+            # 统计每个编号出现了几次。
             counts = Counter(self.rid)
+            # 挑出出现超过一次的。
             duplicates = [rid for rid, count in counts.items() if count > 1]
+            # 报错，并告诉用户是哪些重复了。
             raise ValueError(
                 f"Duplicate request IDs detected within the request: {duplicates}"
             )
 
+    # 【干什么】有没有带图像、视频或音频。
     def contains_mm_input(self) -> bool:
+        # 任意一种有内容就算。
         return (
+            # 图像，
             has_valid_data(self.image_data)
+            # 视频，
             or has_valid_data(self.video_data)
+            # 音频。
             or has_valid_data(self.audio_data)
         )
 
+    # [略过] 把路由标签按图像、视频、音频分开。
     def mm_routing_labels_by_modality(self) -> Optional[Dict[str, List[str]]]:
         """This request's routing labels split by media type, in input order."""
+        # 没有标签，
         if not self.mm_routing_labels:
+            # 就返回 None。
             return None
+        # grouped 放结果，start 是当前读到第几个标签。
         grouped, start = {}, 0
+        # 按固定顺序处理三种类型，标签也是按这个顺序排的。
         for modality, data in (
+            # 图像。
             ("image", self.image_data),
+            # 视频。
             ("video", self.video_data),
+            # 音频。
             ("audio", self.audio_data),
         ):
+            # 这种类型有几个。
             count = _mm_input_count(data)
+            # 有才处理。
             if count:
+                # 切出对应数量的标签。
+                # [例] 2 张图、1 段视频 → 图像取 [0:2]，视频取 [2:3]
                 grouped[modality] = self.mm_routing_labels[start : start + count]
+                # 往后移动。
                 start += count
+        # 返回分好组的标签。
         return grouped
 
+    # 【干什么】把各种写法统一成固定格式。用户可能给一条或一批，
+    # 有些参数可能没给，这个函数处理完之后，后面的代码就不用再判断了。
+    # 【何时被调用】generate_request 的开头。
     def normalize_batch_and_arguments(self):
         """
         Normalize the batch size and arguments for the request.
@@ -507,716 +630,1214 @@ class GenerateReqInput:
             ValueError: If inputs are not properly specified (e.g., none or all of
                        text, input_ids, input_embeds are provided)
         """
+        # 第一步：检查输入是否合理。
         self._validate_inputs()
+        # 第二步：判断是一条还是一批，记下 is_single 和 batch_size。
         self._determine_batch_size()
+        # 两种会话写法只能选一种。
         if self.session_id is not None and self.session_params is not None:
+            # 都给了就报错。
             raise ValueError("session_id and session_params cannot both be set.")
+        # 第三步：n > 1（同一个 prompt 要多个回答）时，把单条变成一批。
         self._handle_parallel_sampling()
 
+        # 单条请求，
         if self.is_single:
+            # 补上默认值。
             self._normalize_single_inputs()
+        # 一批请求，
         else:
+            # 把每个参数都变成长度相同的列表。
             self._normalize_batch_inputs()
 
+        # 最后检查编号有没有重复。
         self._validate_rid_uniqueness()
 
+    # 【干什么】检查用户给的输入和选项有没有冲突。
     def _validate_inputs(self):
         """Validate that the input configuration is valid."""
+        # 检查 prompt 的三种写法：
         if (
+            # 一种都没给，
             self.text is None and self.input_ids is None and self.input_embeds is None
         ) or (
+            # 或者三种全给了：
             self.text is not None
+            # 文本不为空，
             and self.input_ids is not None
+            # token id 不为空，并且向量也不为空。
+            # [坑] 只给两种不会报错，_determine_batch_size 会优先用 text，
+            #      再用 input_ids。
             and self.input_embeds is not None
         ):
+            # 报错。
             raise ValueError(
                 "Either text, input_ids or input_embeds should be provided."
             )
+        # [略过] 以下几项检查都是关于压平格式的，默认不用。
         if (
+            # 用了压平格式，
             self.return_flat_raw_top_logprobs
+            # 又要给多个条目打分，两者不能一起用。
             and self.multi_item_delimiter_indices is not None
         ):
+            # 报错。
             raise ValueError(
                 "return_flat_raw_top_logprobs does not support multi-item "
                 "scoring: delimiter-sparse top logprob rows have no contiguous "
                 "position mapping."
             )
+        # 压平格式只在结束时返回，不能和流式一起用。
         if self.return_flat_raw_output_top_logprobs and self.stream:
+            # 报错。
             raise ValueError(
                 "return_flat_raw_output_top_logprobs is only set on the finished "
                 "response and does not support stream=True."
             )
+        # 要求转成 base64，却没有开启任何一种压平格式。
         if self.return_flat_raw_top_logprobs_b64 and not (
+            # prompt 部分的压平格式，
             self.return_flat_raw_top_logprobs
+            # 或生成部分的压平格式。
             or self.return_flat_raw_output_top_logprobs
         ):
+            # 报错。
             raise ValueError(
                 "return_flat_raw_top_logprobs_b64 requires return_flat_raw_top_logprobs "
                 "or return_flat_raw_output_top_logprobs."
             )
+        # 候选 token 的压平格式同样不能和流式一起用。
         if self.return_flat_raw_sampling_mask and self.stream:
+            # 报错。
             raise ValueError(
                 "return_flat_raw_sampling_mask is only set on the finished response "
                 "and does not support stream=True."
             )
+        # 两个条件同时成立就报错：
         if (
+            # 要求对候选 token 数组做 base64，
             self.return_flat_raw_sampling_mask_b64
+            # 却没有开启压平格式。
             and not self.return_flat_raw_sampling_mask
         ):
+            # 报错。
             raise ValueError(
                 "return_flat_raw_sampling_mask_b64 requires return_flat_raw_sampling_mask."
             )
 
+    # 【干什么】判断是一条还是一批，结果记在 is_single 和 batch_size 里。
     def _determine_batch_size(self):
         """Determine if this is a single example or a batch and the batch size."""
+        # 优先看 text。
         if self.text is not None:
+            # 是字符串，
             if isinstance(self.text, str):
+                # 就是一条。
                 self.is_single = True
+                # 数量为 1。
                 self.batch_size = 1
+            # 是列表，
             else:
+                # 就是一批。
                 self.is_single = False
+                # 列表有多长，就是多少条。
                 self.batch_size = len(self.text)
+            # 已经有文本了，忽略直接给的向量。
             self.input_embeds = None
+        # 没有文本，再看 token id。
         elif self.input_ids is not None:
+            # 列表是空的，
             if len(self.input_ids) == 0:
+                # 看看有没有会话编号。
                 # Session history may supply the entire prompt. The scheduler
                 # rejects requests that are still empty after reconstruction.
                 session_id = (
+                    # 从会话参数里取，
                     self.session_params.get("id")
+                    # 前提是给了字典，
                     if isinstance(self.session_params, dict)
+                    # 否则没有。
                     else None
                 )
+                # 没有会话，
                 if not session_id:
+                    # 空输入没有意义，报错。
                     raise ValueError("input_ids cannot be empty.")
+                # 有会话：历史内容可以当作 prompt，所以允许为空，算作一条。
                 self.is_single = True
+                # 数量为 1。
                 self.batch_size = 1
+            # 第一个元素是整数，例如 [1, 2, 3]，
             elif isinstance(self.input_ids[0], int):
+                # 就是一条。
                 self.is_single = True
+                # 数量为 1。
                 self.batch_size = 1
+            # 第一个元素是列表，例如 [[1, 2], [3]]，
             else:
+                # 就是一批。
                 self.is_single = False
+                # 外层有多长，就是多少条。
                 self.batch_size = len(self.input_ids)
+            # 忽略直接给的向量。
             self.input_embeds = None
+        # 只剩下直接给向量的情况。
         else:
+            # 第二层就是小数，说明是（token 数, 维度）两层，
             if isinstance(self.input_embeds[0][0], float):
+                # 是一条。
                 self.is_single = True
+                # 数量为 1。
                 self.batch_size = 1
+            # 三层，
             else:
+                # 是一批。
                 self.is_single = False
+                # 外层长度就是条数。
                 self.batch_size = len(self.input_embeds)
 
+    # [略过] 取出 beam search 的宽度，1 表示没有使用。
     def _sampling_params_beam_width(self) -> int:
+        # 采样参数是一个字典，
         # 1 means not a beam request.
         if isinstance(self.sampling_params, dict):
+            # 直接取；没有就当作 1。
             return self.sampling_params.get("beam_width") or 1
+        # 是列表，并且不为空，
         elif isinstance(self.sampling_params, list) and self.sampling_params:
+            # 看第一条的设置。
             return self.sampling_params[0].get("beam_width") or 1
+        # 没有给采样参数，也就没有 beam search。
         return 1
 
+    # [略过] 使用 beam search 时，n 表示最后返回几条结果，不需要复制请求。
     def _handle_beam_search_parallel_sampling(self) -> int:
+        # 用了 beam search，
         # No fan-out for beam requests: n means "number of returned sequences".
         if self._sampling_params_beam_width() > 1:
+            # 不复制。
             return 1
+        # 否则按 n 来。
         return self.parallel_sample_num
 
+    # 【干什么】处理 n > 1：同一个 prompt 要求多个回答。
+    # [例] text="你好", n=3 → 变成一批，后面会复制成 3 条
     def _handle_parallel_sampling(self):
         """Handle parallel sampling parameters and adjust batch size if needed."""
+        # 没给采样参数，
         # Determine parallel sample count
         if self.sampling_params is None:
+            # n 就是 1。
             self.parallel_sample_num = 1
+            # 不需要处理。
             return
+        # 整批共用一个字典，
         # Validate before inputs are expanded n times; verify() runs too late.
         elif isinstance(self.sampling_params, dict):
+            # 取出 n，并检查是不是正整数。
             self.parallel_sample_num = validate_n(self.sampling_params.get("n", 1))
+        # 每条各有一个字典，
         else:  # isinstance(self.sampling_params, list):
+            # 先取第一条的 n。
             self.parallel_sample_num = validate_n(self.sampling_params[0].get("n", 1))
+            # 再逐条比较，
             for sampling_params in self.sampling_params:
+                # 整批的 n 必须相同，
                 if self.parallel_sample_num != validate_n(sampling_params.get("n", 1)):
+                    # 不同就报错。
                     raise ValueError(
                         "The parallel_sample_num should be the same for all samples in sample params."
                     )
 
+        # 使用 beam search 时会改成 1。
         self.parallel_sample_num = self._handle_beam_search_parallel_sampling()
 
+        # n > 1，并且只有一条，
         # If using parallel sampling with a single example, convert to batch
         if self.parallel_sample_num > 1 and self.is_single:
+            # 就改成一批的形式。
             self.is_single = False
+            # 给了文本，
             if self.text is not None:
+                # 外面包一层列表。
                 self.text = [self.text]
+            # 给了 token id，
             if self.input_ids is not None:
+                # 包一层。
                 self.input_ids = [self.input_ids]
+            # 给了向量，
             if self.input_embeds is not None:
+                # 包一层。
                 self.input_embeds = [self.input_embeds]
+            # 给了路由标签，
             if self.mm_routing_labels is not None:
+                # 包一层。
                 self.mm_routing_labels = [self.mm_routing_labels]
+            # 图片也包一层，保证一个请求的多张图片还在一起。
             # keep each request's media and hashes together, including empty lists
             self.image_data = batch_single_media_input(self.image_data)
+            # 视频。
             self.video_data = batch_single_media_input(self.video_data)
+            # 音频。
             self.audio_data = batch_single_media_input(self.audio_data)
+            # 图片哈希。
             self.mm_hashes = batch_single_media_input(self.mm_hashes)
+            # 内容校验值。
             self.mm_content_hashes = batch_single_media_input(self.mm_content_hashes)
 
+    # 【干什么】单条请求：给没填的参数补上默认值，并检查类型。
     def _normalize_single_inputs(self):
         """Normalize inputs for a single example."""
+        # 没给采样参数，
         if self.sampling_params is None:
+            # 用空字典，之后全部取默认值。
             self.sampling_params = {}
+        # 给了，
         else:
+            # 就复制一份，避免改动用户自己的字典。
             self.sampling_params = self.sampling_params.copy()
+        # 没给编号，
         if self.rid is None:
+            # 自动生成一个。
             self.rid = uuid.uuid4().hex
+        # 给的不是字符串，
         elif not isinstance(self.rid, str):
+            # 报错。
             raise ValueError("rid should be a string for a single request.")
+        # 没说要不要 logprob，
         if self.return_logprob is None:
+            # 默认不要。
             self.return_logprob = False
+        # 没说从哪里开始，
         if self.logprob_start_len is None:
+            # 默认 -1，只返回生成部分。
             self.logprob_start_len = -1
+        # 没说要前几名，
         if self.top_logprobs_num is None:
+            # 默认 0，不返回。
             self.top_logprobs_num = 0
+        # 没指定要看哪些 token，
         if not self.token_ids_logprob:  # covers both None and []
+            # 统一成 None。
             self.token_ids_logprob = None
+        # 没说要不要候选 token，
         if self.return_sampling_mask is None:
+            # 默认不要。
             self.return_sampling_mask = False
+        # 这两个参数的检查方法相同，一起处理。
         for field_name in ("extra_key", "cache_salt"):
+            # 取出参数值。
             value = getattr(self, field_name)
+            # 给了，但不是字符串，
             if value is not None and not isinstance(value, str):
+                # 报错。
                 raise ValueError(
                     f"{field_name} should be a string for a single request."
                 )
+            # 空字符串等于没给，
             if value == "":
+                # 统一成 None。
                 setattr(self, field_name, None)
+        # [略过] 给了路由标签，
         if self.mm_routing_labels is not None:
+            # 就检查数量和长度。
             _check_mm_routing_labels(
+                # 标签。
                 self.mm_routing_labels,
+                # 报错时显示的名字。
                 "mm_routing_labels",
+                # 图片、视频、音频加起来有几个。
                 _mm_input_count(self.image_data, self.video_data, self.audio_data),
             )
+        # [略过] 单条请求不能给一个列表。
         if isinstance(self.kv_hints, list):
+            # 报错。
             raise ValueError("kv_hints should be a single envelope for one request.")
+        # [略过] 把字典转换成内部格式。
         self.kv_hints = (
+            # 没给就是 None。
             decode_kv_hints_envelope(self.kv_hints) if self.kv_hints else None
         )
 
+    # 【干什么】一批请求：把每个参数都变成长度为 num 的列表。
     def _normalize_batch_inputs(self):
         """Normalize inputs for a batch of examples, including parallel sampling expansion."""
+        # 每条只要一个回答，
         # Calculate expanded batch size
         if self.parallel_sample_num == 1:
+            # 总数就是请求数。
             num = self.batch_size
+        # 每条要多个回答，
         else:
+            # 总数 = 请求数 × n。
+            # [例] 2 个 prompt，n=3 → num=6
             # Expand parallel_sample_num
             num = self.batch_size * self.parallel_sample_num
 
+        # 复制 prompt。
         # Expand input based on type
         self._expand_inputs(num)
+        # 编号。
         self._normalize_rid(num)
+        # 整理 LoRA。
         self._normalize_lora_paths(num)
+        # 图片。必须在哈希之前处理。
         self._normalize_image_data(num)
+        # 图片哈希，要用到上一步整理好的图片。
         self._normalize_mm_hashes(num)
+        # 视频。
         self._normalize_video_data(num)
+        # 音频。
         self._normalize_audio_data(num)
+        # 路由标签，要等三种媒体都整理好才能数。
         self._normalize_mm_routing_labels(num)
+        # 采样参数。
         self._normalize_sampling_params(num)
+        # 水印。
         self._normalize_watermark(num)
+        # logprob 相关的几个参数。
         self._normalize_logprob_params(num)
+        # 隐藏状态。
         self._normalize_return_hidden_states(num)
+        # 自定义 logits 处理函数。
         self._normalize_custom_logit_processor(num)
+        # 额外的缓存 key。
         self._normalize_extra_key(num)
+        # 缓存隔离标记。
         self._normalize_cache_salt(num)
+        # KV 缓存提示。
         self._normalize_kv_hints(num)
+        # PD 分离相关的几个参数。
         self._normalize_bootstrap_params(num)
 
+    # 【干什么】把 prompt 复制 n 遍。
+    # [例] ["A", "B"]，n=2 → ["A", "B", "A", "B"]，注意不是 A A B B
     def _expand_inputs(self, num):
         """Expand the main inputs (text, input_ids, input_embeds) for parallel sampling."""
+        # 给的是文本，
         if self.text is not None:
+            # 不是列表，
             if not isinstance(self.text, list):
+                # 报错。
                 raise ValueError("Text should be a list for batch processing.")
+            # 整个列表重复 n 遍。
             self.text = self.text * self.parallel_sample_num
+        # 给的是 token id，
         elif self.input_ids is not None:
+            # 必须是列表的列表，
             if not isinstance(self.input_ids, list) or not isinstance(
                 self.input_ids[0], list
             ):
+                # 否则报错。
                 raise ValueError(
                     "input_ids should be a list of lists for batch processing."
                 )
+            # 重复 n 遍。
             self.input_ids = self.input_ids * self.parallel_sample_num
+        # 给的是向量，
         elif self.input_embeds is not None:
+            # 不是列表，
             if not isinstance(self.input_embeds, list):
+                # 报错。
                 raise ValueError("input_embeds should be a list for batch processing.")
+            # 重复 n 遍。
             self.input_embeds = self.input_embeds * self.parallel_sample_num
 
+    # 【干什么】整理 LoRA 参数。
     def _normalize_lora_paths(self, num):
         """Normalize LoRA paths for batch processing."""
+        # 没给就保持 None。
         if self.lora_path is not None:
+            # 只给了一个，
             if isinstance(self.lora_path, str):
+                # 整批共用。
                 self.lora_path = [self.lora_path] * num
+            # 每条各给一个，
             elif isinstance(self.lora_path, list):
+                # 跟着 prompt 重复 n 遍。
                 self.lora_path = self.lora_path * self.parallel_sample_num
+            # 其他类型，
             else:
+                # 报错。
                 raise ValueError("lora_path should be a list or a string.")
 
+    # [略过] 整理图片。最终格式：每个请求对应一个图片列表。
     def _normalize_image_data(self, num):
         """Normalize image data for batch processing."""
+        # 没有图片，
         if self.image_data is None:
+            # 每条都是 None。
             self.image_data = [None] * num
+        # 只给了一张，
         elif not isinstance(self.image_data, list):
+            # 整批共用这一张。
             # Single image, convert to list of single-image lists
             self.image_data = [[self.image_data]] * num
+            # 类型都是单图。
             self.modalities = ["image"] * num
+        # 给了列表，
         elif isinstance(self.image_data, list):
+            # 是空的，当作没有图片。
             # Handle empty list case - treat as no images
             if len(self.image_data) == 0:
+                # 每条都是 None。
                 self.image_data = [None] * num
+                # 处理完毕。
                 return
 
+            # 数量必须与请求数相同，
             if len(self.image_data) != self.batch_size:
+                # 否则报错。
                 raise ValueError(
                     "The length of image_data should be equal to the batch size."
                 )
 
+            # 记录每条是单图还是多图。
             self.modalities = []
+            # 已经是列表的列表，
             if len(self.image_data) > 0 and isinstance(self.image_data[0], list):
+                # 逐条查看。
                 # Already a list of lists, keep as is
                 for i in range(len(self.image_data)):
+                    # 这一条没有图片，
                     if self.image_data[i] is None or self.image_data[i] == [None]:
+                        # 类型为 None。
                         self.modalities.append(None)
+                    # 有一张，
                     elif len(self.image_data[i]) == 1:
+                        # 是单图。
                         self.modalities.append("image")
+                    # 有多张，
                     elif len(self.image_data[i]) > 1:
+                        # 是多图。
                         self.modalities.append("multi-images")
+                    # 空列表，
                     else:
+                        # 也算没有图片。
                         # Ensure len(self.modalities) == len(self.image_data)
                         self.modalities.append(None)
+                # 跟着 prompt 重复 n 遍。
                 # Expand parallel_sample_num
                 self.image_data = self.image_data * self.parallel_sample_num
+                # 类型也重复 n 遍。
                 self.modalities = self.modalities * self.parallel_sample_num
+            # 每条只有一张图，写成了一层列表。
             else:
+                # 给每张图包一层列表，统一格式。
                 # List of images for a batch, wrap each in a list
                 wrapped_images = [[img] for img in self.image_data]
+                # 重复 n 遍。
                 # Expand for parallel sampling
                 self.image_data = wrapped_images * self.parallel_sample_num
+                # 类型都是单图。
                 self.modalities = ["image"] * num
 
+    # [略过] 整理图片哈希，让它们与图片一一对应。
     def _normalize_mm_hashes(self, num):
         """Align per-media hashes with normalized batched image inputs."""
+        # 两个参数的处理方法相同。
         for field_name in ("mm_hashes", "mm_content_hashes"):
+            # 取出参数值。
             hashes = getattr(self, field_name)
+            # 没给，
             if hashes is None:
+                # 每条都是 None。
                 setattr(self, field_name, [None] * num)
+                # 处理下一个参数。
                 continue
+            # 不是列表，
             if not isinstance(hashes, list):
+                # 报错。
                 raise ValueError(f"{field_name} must be a list")
+            # 数量与请求数不同，
             if len(hashes) != self.batch_size:
+                # 报错。
                 raise ValueError(
                     f"The length of {field_name} should equal the batch size"
                 )
 
+            # 放整理好的结果。
             normalized = []
+            # 逐条处理。
             for request_index, request_hashes in enumerate(hashes):
+                # 这一条的图片。
                 images = self.image_data[request_index]
+                # 有几张。
                 image_count = len(images or [])
+                # 已经是列表，
                 if isinstance(request_hashes, list):
+                    # 直接用。
                     per_request = request_hashes
+                # 只有一张图，并且只给了一个哈希，
                 elif image_count == 1:
+                    # 包一层列表。
                     per_request = [request_hashes]
+                # 有多张图却只给了一个，
                 else:
+                    # 没法对应，报错。
                     raise ValueError(
                         f"{field_name}[{request_index}] must be a list with one "
                         "entry per image"
                     )
+                # 哈希数量与图片数量不同，
                 if len(per_request) != image_count:
+                    # 报错。
                     raise ValueError(
                         f"{field_name}[{request_index}] has {len(per_request)} "
                         f"entries for {image_count} images"
                     )
+                # 放进结果。
                 normalized.append(per_request)
+            # 重复 n 遍后写回去。
             setattr(self, field_name, normalized * self.parallel_sample_num)
 
+    # [略过] 整理路由标签。
     def _normalize_mm_routing_labels(self, num):
         """Split batched routing labels per request and validate them.
 
         Runs after image, video and audio normalization: each request's
         labels are counted against its inputs of every modality.
         """
+        # 取出标签。
         labels = self.mm_routing_labels
+        # 没给，
         if labels is None:
+            # 每条都是 None。
             self.mm_routing_labels = [None] * num
+            # 处理完毕。
             return
+        # 不是列表，或者数量不对，
         if not isinstance(labels, list) or len(labels) != self.batch_size:
+            # 报错。
             raise ValueError(
                 "mm_routing_labels must be a list with one entry per request"
             )
+        # 放整理好的结果。
         normalized = []
+        # 逐条处理。
         for request_index, request_labels in enumerate(labels):
+            # 只给了一个字符串，
             if isinstance(request_labels, str):
+                # 包一层列表。
                 request_labels = [request_labels]
+            # 这一条有标签，
             if request_labels is not None:
+                # 检查数量和长度。
                 _check_mm_routing_labels(
+                    # 标签。
                     request_labels,
+                    # 报错时显示的名字。
                     f"mm_routing_labels[{request_index}]",
+                    # 这一条总共有几个媒体输入：
                     _mm_input_count(
+                        # 图片，
                         self.image_data[request_index],
+                        # 视频，
                         self.video_data[request_index],
+                        # 音频。
                         self.audio_data[request_index],
                     ),
                 )
+            # 放进结果。
             normalized.append(request_labels)
+        # 重复 n 遍后写回去。
         self.mm_routing_labels = normalized * self.parallel_sample_num
 
+    # [略过] 整理视频。
     def _normalize_video_data(self, num):
         """Normalize video data for batch processing."""
+        # 没给，
         if self.video_data is None or (
+            # 或者是空列表，
             isinstance(self.video_data, list) and not self.video_data
         ):
+            # 每条都是 None。
             self.video_data = [None] * num
+        # 只给了一个，
         elif not isinstance(self.video_data, list):
+            # 整批共用。
             self.video_data = [self.video_data] * num
+        # 给了列表，
         elif isinstance(self.video_data, list):
+            # 重复 n 遍。
             self.video_data = self.video_data * self.parallel_sample_num
 
+    # [略过] 整理音频，方法与视频相同。
     def _normalize_audio_data(self, num):
         """Normalize audio data for batch processing."""
+        # 没给，
         if self.audio_data is None or (
+            # 或者是空列表，
             isinstance(self.audio_data, list) and not self.audio_data
         ):
+            # 每条都是 None。
             self.audio_data = [None] * num
+        # 只给了一个，
         elif not isinstance(self.audio_data, list):
+            # 整批共用。
             self.audio_data = [self.audio_data] * num
+        # 给了列表，
         elif isinstance(self.audio_data, list):
+            # 重复 n 遍。
             self.audio_data = self.audio_data * self.parallel_sample_num
 
+    # 【干什么】整理采样参数，保证每条都有自己独立的一份。
     def _normalize_sampling_params(self, num):
         """Normalize sampling parameters for batch processing."""
+        # 没给，
         if self.sampling_params is None:
+            # 每条一个空字典。
+            # [坑] 不能写成 [{}] * num，那样所有请求共用同一个字典，改一个全都变。
             self.sampling_params = [{} for _ in range(num)]
+        # 整批共用一个，
         elif isinstance(self.sampling_params, dict):
+            # 给每条复制一份。
             self.sampling_params = [self.sampling_params.copy() for _ in range(num)]
+        # 每条各有一个，
         else:  # Already a list
+            # 重复 n 遍，再逐个复制。
             self.sampling_params = [
+                # 复制这一份，
                 params.copy()
+                # 来自重复后的列表。
                 for params in self.sampling_params * self.parallel_sample_num
             ]
+        # 之前拆出来的单条缓存已经过时，删掉。
         self.__dict__.pop("_sub_obj_cache", None)
 
+    # [略过] 整理水印设置。
     def _normalize_watermark(self, num):
+        # 每条各有一个，
         if isinstance(self.watermark, list):
+            # 数量不对，
             if len(self.watermark) != self.batch_size:
+                # 报错。
                 raise ValueError(
                     "The length of watermark should be equal to the batch size."
                 )
+            # 重复 n 遍。
             self.watermark = self.watermark * self.parallel_sample_num
+        # 只有一个（或者没给），
         else:
+            # 整批共用。
             self.watermark = [self.watermark] * num
 
+    # 【干什么】整理请求编号。
     def _normalize_rid(self, num):
         """Normalize request IDs for batch processing."""
+        # 没给，
         if self.rid is None:
+            # 每条自动生成一个。
             self.rid = [uuid.uuid4().hex for _ in range(num)]
+        # 只给了一个，
         elif isinstance(self.rid, str):
+            # 加上序号。
+            # [例] rid="abc"，3 条 → abc_0、abc_1、abc_2
             # Unpadded on purpose: clients and the Rust server rebuild `<rid>_<i>`.
             new_rids = [f"{self.rid}_{i}" for i in range(num)]
+            # 写回去。
             self.rid = new_rids
+        # 每条各给一个，
         elif isinstance(self.rid, list):
+            # 数量不对，
             # Note: the length of rid shall be the same as the batch_size,
             # as the rid would be expanded for parallel sampling in tokenizer_manager
             if len(self.rid) != self.batch_size:
+                # 报错。
                 raise ValueError(
                     "The specified rids length mismatch with the batch_size for batch processing."
                 )
+        # 其他类型，
         else:
+            # 报错。
             raise ValueError("The rid should be a string or a list of strings.")
 
+    # 【干什么】整理与 logprob 有关的几个参数。
     def _normalize_logprob_params(self, num):
         """Normalize logprob-related parameters for batch processing."""
 
+        # 这几个参数规则相同，所以写成一个小函数。
         # Helper function to normalize a parameter
         def normalize_param(param, default_value, param_name):
+            # 没给，
             if param is None:
+                # 每条都用默认值。
                 return [default_value] * num
+            # 只给了一个，
             elif not isinstance(param, list):
+                # 整批共用。
                 return [param] * num
+            # 每条各有一个，
             else:
+                # 又要求多个回答，
                 if self.parallel_sample_num > 1:
+                    # 不支持这种组合，报错。
                     raise ValueError(
                         f"Cannot use list {param_name} with parallel_sample_num > 1"
                     )
+                # 直接使用。
                 return param
 
+        # 是否返回 logprob，默认不返回。
         # Normalize each logprob parameter
         self.return_logprob = normalize_param(
             self.return_logprob, False, "return_logprob"
         )
+        # 从哪里开始，默认 -1（只看生成部分）。
         self.logprob_start_len = normalize_param(
             self.logprob_start_len, -1, "logprob_start_len"
         )
+        # 返回前几名，默认 0。
         self.top_logprobs_num = normalize_param(
             self.top_logprobs_num, 0, "top_logprobs_num"
         )
+        # 是否返回候选 token，默认不返回。
         self.return_sampling_mask = normalize_param(
             self.return_sampling_mask, False, "return_sampling_mask"
         )
+        # 候选 token 概率的返回方式，默认没指定。
         self.sampling_logprobs_mode = normalize_param(
             self.sampling_logprobs_mode, None, "sampling_logprobs_mode"
         )
 
+        # 没给，
         # Handle token_ids_logprob specially due to its nested structure
         if not self.token_ids_logprob:  # covers both None and []
+            # 每条都是 None。
             self.token_ids_logprob = [None] * num
+        # 只给了一个 token id，
         elif not isinstance(self.token_ids_logprob, list):
+            # 变成每条一个列表。
+            # [例] 5，3 条 → [[5], [5], [5]]
             self.token_ids_logprob = [[self.token_ids_logprob] for _ in range(num)]
+        # 给了一层列表，表示整批共用这几个 token，
         elif not isinstance(self.token_ids_logprob[0], list):
+            # 每条复制一份。
             self.token_ids_logprob = [
+                # 用 deepcopy，保证各条互不影响。
                 copy.deepcopy(self.token_ids_logprob) for _ in range(num)
             ]
+        # 给了两层列表，又要求多个回答，
         elif self.parallel_sample_num > 1:
+            # 不支持这种组合，报错。
             raise ValueError(
                 "Cannot use list token_ids_logprob with parallel_sample_num > 1"
             )
 
+    # [略过] 整理"是否返回隐藏状态"。
     def _normalize_return_hidden_states(self, num):
         """Normalize and validate per-request hidden-state return modes."""
+        # 每条各有一个，
         if isinstance(self.return_hidden_states, list):
+            # 数量不对，
             if len(self.return_hidden_states) != self.batch_size:
+                # 报错。
                 raise ValueError(
                     "The length of return_hidden_states should be equal to the batch size."
                 )
+            # 逐个检查，
             for mode in self.return_hidden_states:
+                # 取值不合法时会在里面报错。
                 get_return_hidden_states_mode(mode)
+            # 重复 n 遍。
             self.return_hidden_states = (
                 self.return_hidden_states * self.parallel_sample_num
             )
+        # 只有一个，
         else:
+            # 检查是否合法。
             get_return_hidden_states_mode(self.return_hidden_states)
+            # 整批共用。
             self.return_hidden_states = [self.return_hidden_states] * num
 
+    # [略过] 整理自定义 logits 处理函数。
     def _normalize_custom_logit_processor(self, num):
         """Normalize custom logit processor for batch processing."""
+        # 没给，
         if self.custom_logit_processor is None:
+            # 每条都是 None。
             self.custom_logit_processor = [None] * num
+        # 只给了一个，
         elif not isinstance(self.custom_logit_processor, list):
+            # 整批共用。
             self.custom_logit_processor = [self.custom_logit_processor] * num
+        # 每条各有一个，又要求多个回答，
         elif self.parallel_sample_num > 1:
+            # 不支持，报错。
             raise ValueError(
                 "Cannot use list custom_logit_processor with parallel_sample_num > 1"
             )
 
+    # 【干什么】整理额外的缓存 key。
     def _normalize_extra_key(self, num):
         """Normalize extra_key for batch processing."""
+        # 没给，
         if self.extra_key is None:
+            # 保持 None。
             return
+        # 只给了一个，
         if isinstance(self.extra_key, str):
+            # 空字符串当作没给。
             value = self.extra_key or None
+            # 整批共用。
             self.extra_key = [value] * num
+        # 每条各有一个，
         elif isinstance(self.extra_key, list):
+            # 数量不对，
             if len(self.extra_key) != self.batch_size:
+                # 报错。
                 raise ValueError(
                     "The length of extra_key should be equal to the batch size."
                 )
+            # 有的不是字符串，
             if any(not isinstance(value, str) for value in self.extra_key):
+                # 报错。
                 raise ValueError("Every extra_key should be a string.")
+            # 空字符串统一成 None。
             self.extra_key = [value or None for value in self.extra_key]
+            # 重复 n 遍。
             self.extra_key = self.extra_key * self.parallel_sample_num
+        # 其他类型，
         else:
+            # 报错。
             raise ValueError("extra_key should be a list or a string.")
 
+    # 【干什么】整理缓存隔离标记，规则与上面的 extra_key 完全相同。
     def _normalize_cache_salt(self, num):
         """Normalize cache_salt for batch processing."""
+        # 没给，
         if self.cache_salt is None:
+            # 保持 None。
             return
+        # 只给了一个，
         if isinstance(self.cache_salt, str):
+            # 空字符串当作没给。
             value = self.cache_salt or None
+            # 整批共用。
             self.cache_salt = [value] * num
+        # 每条各有一个，
         elif isinstance(self.cache_salt, list):
+            # 数量不对，
             if len(self.cache_salt) != self.batch_size:
+                # 报错。
                 raise ValueError(
                     "The length of cache_salt should be equal to the batch size."
                 )
+            # 有的不是字符串，
             if any(not isinstance(value, str) for value in self.cache_salt):
+                # 报错。
                 raise ValueError("Every cache_salt should be a string.")
+            # 空字符串统一成 None。
             self.cache_salt = [value or None for value in self.cache_salt]
+            # 重复 n 遍。
             self.cache_salt = self.cache_salt * self.parallel_sample_num
+        # 其他类型，
         else:
+            # 报错。
             raise ValueError("cache_salt should be a list or a string.")
 
+    # [略过] 整理 KV 缓存提示。
     def _normalize_kv_hints(self, num):
         """Normalize kv_hints for batch processing."""
+        # 没给，
         if self.kv_hints is None:
+            # 保持 None。
             return
+        # 只给了一个，
         if isinstance(self.kv_hints, (dict, KvHintsEnvelope)):
+            # 转换成内部格式，整批共用。
             self.kv_hints = [decode_kv_hints_envelope(self.kv_hints)] * num
+        # 每条各有一个，
         elif isinstance(self.kv_hints, list):
+            # 数量不对，
             if len(self.kv_hints) != self.batch_size:
+                # 报错。
                 raise ValueError(
                     "The length of kv_hints should be equal to the batch size."
                 )
+            # 逐个转换。
             self.kv_hints = [
+                # 没给的保持 None。
                 decode_kv_hints_envelope(value) if value else None
+                # 遍历每一条。
                 for value in self.kv_hints
             ]
+            # 重复 n 遍。
             self.kv_hints = self.kv_hints * self.parallel_sample_num
+        # 其他类型，
         else:
+            # 报错。
             raise ValueError("kv_hints should be a list or a dict.")
 
+    # [略过] 整理 PD 分离的五个参数，每个都是三种情况：没给、给了一个、给了列表。
     def _normalize_bootstrap_params(self, num):
         """Normalize bootstrap parameters for batch processing."""
+        # prefill 端的地址。没给，
         # Normalize bootstrap_host
         if self.bootstrap_host is None:
+            # 每条都是 None。
             self.bootstrap_host = [None] * num
+        # 只给了一个，
         elif not isinstance(self.bootstrap_host, list):
+            # 整批共用。
             self.bootstrap_host = [self.bootstrap_host] * num
+        # 给了列表，
         elif isinstance(self.bootstrap_host, list):
+            # 重复 n 遍。
             self.bootstrap_host = self.bootstrap_host * self.parallel_sample_num
 
+        # 端口，规则相同。没给，
         # Normalize bootstrap_port
         if self.bootstrap_port is None:
+            # 每条都是 None。
             self.bootstrap_port = [None] * num
+        # 只给了一个，
         elif not isinstance(self.bootstrap_port, list):
+            # 整批共用。
             self.bootstrap_port = [self.bootstrap_port] * num
+        # 给了列表，
         elif isinstance(self.bootstrap_port, list):
+            # 重复 n 遍。
             self.bootstrap_port = self.bootstrap_port * self.parallel_sample_num
 
+        # 配对编号。没给，
         # Normalize bootstrap_room
         if self.bootstrap_room is None:
+            # 每条都是 None。
             self.bootstrap_room = [None] * num
+        # 只给了一个，
         elif not isinstance(self.bootstrap_room, list):
+            # 不能共用，要依次加 1，因为每个请求的配对编号必须不同。
+            # [例] 100，3 条 → 100、101、102
             self.bootstrap_room = [self.bootstrap_room + i for i in range(num)]
+        # 给了列表，
         elif isinstance(self.bootstrap_room, list):
+            # 重复 n 遍。
             self.bootstrap_room = self.bootstrap_room * self.parallel_sample_num
 
+        # 配对的 key。没给，
         # Normalize bootstrap_pair_key
         if self.bootstrap_pair_key is None:
+            # 每条都是 None。
             self.bootstrap_pair_key = [None] * num
+        # 只给了一个，
         elif not isinstance(self.bootstrap_pair_key, list):
+            # 整批共用。
             self.bootstrap_pair_key = [self.bootstrap_pair_key] * num
+        # 给了列表，
         elif isinstance(self.bootstrap_pair_key, list):
+            # 重复 n 遍。
             self.bootstrap_pair_key = self.bootstrap_pair_key * self.parallel_sample_num
 
+        # decode 端的 TP 数。没给，
         # Normalize decode_tp_size
         if self.decode_tp_size is None:
+            # 每条都是 None。
             self.decode_tp_size = [None] * num
+        # 只给了一个，
         elif not isinstance(self.decode_tp_size, list):
+            # 整批共用。
             self.decode_tp_size = [self.decode_tp_size] * num
+        # 给了列表，
         elif isinstance(self.decode_tp_size, list):
+            # 重复 n 遍。
             self.decode_tp_size = self.decode_tp_size * self.parallel_sample_num
 
+    # [略过] 取出第 i 条的位置向量。
     def _get_positional_embed_overrides_item(
         self, i: int
     ) -> Optional[PositionalEmbeds]:
         """Extract the i-th item from positional_embed_overrides."""
+        # 没给，
         if self.positional_embed_overrides is None:
+            # 返回 None。
             return None
+        # 整批共用一个，
         if isinstance(self.positional_embed_overrides, PositionalEmbeds):
+            # 直接返回它。
             return self.positional_embed_overrides
+        # 是列表，取第 i 个。
         return self.positional_embed_overrides[i]
 
+    # 【干什么】让 obj[i] 可以取出一批里的第 i 条，返回一个新的单条 GenerateReqInput。
     def __getitem__(self, i):
+        # 缓存放在对象自己身上，第一次使用时创建。
         # Cache sub-objects so that repeated obj[i] calls return the same instance.
         # This avoids subtle bugs where different call sites get divergent objects.
         cache = self.__dict__.setdefault("_sub_obj_cache", {})
+        # 之前取过，
         if i in cache:
+            # 直接返回同一个对象。
             return cache[i]
+        # 新建一个单条请求。下面的参数分两类：带 [i] 的每条不同，不带的整批共用。
         sub = GenerateReqInput(
+            # 第 i 条：请求编号。
             rid=self.rid[i],
+            # 整批共用：会话编号。
             session_id=self.session_id,
+            # 第 i 条：prompt 文本；整批都没给就是 None。
             text=self.text[i] if self.text is not None else None,
+            # 第 i 条：prompt 的 token id；整批都没给就是 None。
             input_ids=self.input_ids[i] if self.input_ids is not None else None,
+            # 第 i 条：直接给的输入向量；整批都没给就是 None。
             input_embeds=(
                 self.input_embeds[i] if self.input_embeds is not None else None
             ),
+            # 第 i 条：图片。
             image_data=self.image_data[i],
+            # 第 i 条：视频。
             video_data=self.video_data[i],
+            # 第 i 条：音频。
             audio_data=self.audio_data[i],
+            # 第 i 条：图片哈希；整批都没给就是 None。
             mm_hashes=self.mm_hashes[i] if self.mm_hashes is not None else None,
+            # 第 i 条：路由标签；整批都没给就是 None。
             mm_routing_labels=(
                 self.mm_routing_labels[i]
                 if self.mm_routing_labels is not None
                 else None
             ),
+            # 第 i 条：内容校验值；整批都没给就是 None。
             mm_content_hashes=(
                 self.mm_content_hashes[i]
                 if self.mm_content_hashes is not None
                 else None
             ),
+            # 第 i 条：采样参数。
             sampling_params=self.sampling_params[i],
+            # 第 i 条：水印设置。
             watermark=self.watermark[i],
+            # 第 i 条：是否返回 logprob。
             return_logprob=self.return_logprob[i],
+            # 第 i 条：从哪个位置开始返回 logprob。
             logprob_start_len=self.logprob_start_len[i],
+            # 第 i 条：每个位置返回前几名。
             top_logprobs_num=self.top_logprobs_num[i],
+            # 第 i 条：指定要看哪些 token 的概率。
             token_ids_logprob=self.token_ids_logprob[i],
+            # 第 i 条：是否返回候选 token。
             return_sampling_mask=self.return_sampling_mask[i],
+            # 第 i 条：候选 token 概率的返回方式。
             sampling_logprobs_mode=self.sampling_logprobs_mode[i],
+            # 整批共用：logprob 里是否带文字。
             return_text_in_logprobs=self.return_text_in_logprobs,
+            # 整批共用：prompt 的 logprob 是否用压平格式。
             return_flat_raw_top_logprobs=self.return_flat_raw_top_logprobs,
+            # 整批共用：输出的 logprob 是否用压平格式。
             return_flat_raw_output_top_logprobs=self.return_flat_raw_output_top_logprobs,
+            # 整批共用：压平数组是否转成 base64。
             return_flat_raw_top_logprobs_b64=self.return_flat_raw_top_logprobs_b64,
+            # 整批共用：候选 token 是否用压平格式。
             return_flat_raw_sampling_mask=self.return_flat_raw_sampling_mask,
+            # 整批共用：候选 token 数组是否转成 base64。
             return_flat_raw_sampling_mask_b64=self.return_flat_raw_sampling_mask_b64,
+            # 整批共用：是否流式返回。
             stream=self.stream,
+            # 整批共用：是否计入指标。
             log_metrics=self.log_metrics,
+            # 第 i 条：是否返回隐藏状态；如果不是列表，就整批共用。
             return_hidden_states=(
                 self.return_hidden_states[i]
                 if isinstance(self.return_hidden_states, list)
                 else self.return_hidden_states
             ),
+            # 整批共用：是否返回 MoE 专家选择。
             return_routed_experts=self.return_routed_experts,
+            # 整批共用：专家选择从哪个位置开始返回。
             routed_experts_start_len=self.routed_experts_start_len,
+            # 整批共用：是否返回稀疏注意力选中的位置。
             return_indexer_topk=self.return_indexer_topk,
+            # 第 i 条：输入的类型；整批都没给就是 None。
             modalities=self.modalities[i] if self.modalities else None,
+            # 整批共用：会话参数。
             session_params=self.session_params,
+            # 第 i 条：LoRA 路径；整批都没给就是 None。
             lora_path=self.lora_path[i] if self.lora_path is not None else None,
+            # 第 i 条：LoRA 编号；整批都没给就是 None。
             lora_id=self.lora_id[i] if self.lora_id is not None else None,
+            # 第 i 条：自定义的 logits 处理函数；整批都没给就是 None。
             custom_logit_processor=(
                 self.custom_logit_processor[i]
                 if self.custom_logit_processor is not None
                 else None
             ),
+            # 整批共用：多模态处理器的额外参数。
             mm_processor_kwargs=self.mm_processor_kwargs,
+            # 第 i 条：位置向量。
             positional_embed_overrides=self._get_positional_embed_overrides_item(i),
+            # 第 i 条：PD 分离：prefill 端地址；整批都没给就是 None。
             # If `__getitem__` is called, these bootstrap fields must be lists.
             bootstrap_host=(
                 self.bootstrap_host[i] if self.bootstrap_host is not None else None
             ),
+            # 第 i 条：PD 分离：prefill 端端口；整批都没给就是 None。
             bootstrap_port=(
                 self.bootstrap_port[i] if self.bootstrap_port is not None else None
             ),
+            # 第 i 条：PD 分离：配对编号；整批都没给就是 None。
             bootstrap_room=(
                 self.bootstrap_room[i] if self.bootstrap_room is not None else None
             ),
+            # 第 i 条：PD 分离：配对的 key；整批都没给就是 None。
             bootstrap_pair_key=(
                 self.bootstrap_pair_key[i]
                 if self.bootstrap_pair_key is not None
                 else None
             ),
+            # 第 i 条：PD 分离：decode 端的 TP 数；整批都没给就是 None。
             decode_tp_size=(
                 self.decode_tp_size[i] if self.decode_tp_size is not None else None
             ),
+            # 整批共用：指定由哪份 DP 副本处理。
             routed_dp_rank=self.routed_dp_rank,
+            # 整批共用：PD 分离：由哪份 prefill 副本处理过。
             disagg_prefill_dp_rank=self.disagg_prefill_dp_rank,
+            # 整批共用：对话编号。
             conversation_id=self.conversation_id,
+            # 整批共用：结果送回的地址。
             http_worker_ipc=self.http_worker_ipc,
+            # 整批共用：是否需要思考。
             require_reasoning=self.require_reasoning,
+            # 整批共用：思考长度上限。
             max_thinking_tokens=self.max_thinking_tokens,
+            # 整批共用：优先级。
             priority=self.priority,
+            # 第 i 条：额外的缓存 key；整批都没给就是 None。
             extra_key=self.extra_key[i] if self.extra_key is not None else None,
+            # 第 i 条：缓存隔离标记；整批都没给就是 None。
             cache_salt=(self.cache_salt[i] if self.cache_salt is not None else None),
+            # 第 i 条：KV 缓存提示；整批都没给就是 None。
             kv_hints=(self.kv_hints[i] if self.kv_hints is not None else None),
+            # 整批共用：是否禁止写日志。
             no_logs=self.no_logs,
+            # 整批共用：自定义指标标签。
             custom_labels=self.custom_labels,
+            # 整批共用：是否返回字节。
             return_bytes=self.return_bytes,
+            # 整批共用：是否返回熵。
             return_entropy=self.return_entropy,
+            # 整批共用：是否返回 prompt 的 token id。
             return_prompt_token_ids=self.return_prompt_token_ids,
+            # 整批共用：外部追踪信息。
             external_trace_header=self.external_trace_header,
+            # 整批共用：收到请求的时间。
             received_time=self.received_time,
+            # 第 i 条：多条目打分的分隔位置；整批都没给就是 None。
             multi_item_delimiter_indices=(
                 self.multi_item_delimiter_indices[i]
                 if self.multi_item_delimiter_indices is not None
                 else None
             ),
+            # 第 i 条：要读取结果的 token 位置；整批都没给就是 None。
             token_indices_to_pool=(
                 self.token_indices_to_pool[i]
                 if self.token_indices_to_pool is not None
                 else None
             ),
         )
+        # 放进缓存。
         cache[i] = sub
+        # 返回这一条。
         return sub
 
 
@@ -1226,138 +1847,194 @@ class GenerateReqInput:
 # 【关键字段】input_ids、sampling_params、stream，以及基类里的 rid
 # [对照 nano-vllm] 相当于创建 Sequence 时传入的参数。
 class TokenizedGenerateReqInput(BaseReq, kw_only=True):
+    # 原始 prompt 文本。用户直接给 token id 时是 None。
     input_text: Optional[Union[str, List[Union[str, List[str]]]]]
+    # 分好词的 token id。用紧凑的整数数组存放，跨进程传输更快。
     # The input token ids
     input_ids: Optional[array]  # Optional[array[int]]
+    # [略过] 直接给的输入向量，一般是 None。
     # The input embeds
     input_embeds: Optional[List[List[float]]]
+    # 处理好的图像、视频、音频特征。纯文本时是 None。
     # The multimodal inputs
     mm_inputs: Optional[MultimodalProcessorOutput]
+    # [略过] BERT 类模型的分段编号。
     token_type_ids: Optional[List[int]]
+    # 采样参数，已经从字典变成了对象。
     # The sampling parameters
     sampling_params: SamplingParams
+    # 是否返回每个 token 的对数概率。
     # Whether to return the logprobs
     return_logprob: bool
+    # 从 prompt 的第几个 token 开始返回。-1 表示只返回生成部分。
     # If return logprobs, the start location in the prompt for returning logprobs.
     logprob_start_len: int
+    # 每个位置返回概率最高的前几个 token。
     # If return logprobs, the number of top logprobs to return at each position.
     top_logprobs_num: int
+    # 额外想看哪几个 token 的概率，例如 "是" 和 "否"。
     # If return logprobs, the token id to return logprob for
     token_ids_logprob: Optional[List[int]]
+    # 是否流式返回：True = 边生成边返回，False = 全部生成完再返回。
     # Whether to stream output
     stream: bool
+    # [略过] 是否返回每一步有哪些候选 token（经过 top_p 等筛选后剩下的）。
     # Whether to return sparse output-token support from top-k/top-p/min-p sampling.
     return_sampling_mask: bool = False
+    # [略过] prompt 部分用压平的数组返回，数据量大时更快。
     # Assemble prompt top logprobs as flat arrays scheduler-side (see
     # GenerateReqInput.return_flat_raw_top_logprobs). The b64 flag stays
     # tokenizer-manager-side: the scheduler ships arrays either way.
     return_flat_raw_top_logprobs: bool = False
 
+    # [略过] 是否返回模型内部的隐藏状态。
     # Whether to return hidden states
     return_hidden_states: ReturnHiddenStatesMode = False
 
+    # [略过] 是否返回每个 token 走了哪些 MoE 专家。
     # Whether to return captured routed experts
     return_routed_experts: bool = False
+    # [略过] 从第几个 token 开始返回。
     # See GenerateReqInput.routed_experts_start_len.
     routed_experts_start_len: int = 0
+    # [略过] 是否返回稀疏注意力选中的位置。
     return_indexer_topk: bool = False
 
+    # 同一个会话的多次请求可以用相同的编号。它只是标记，不改变 prompt。
     # Session info for continual prompting
     session_id: Optional[str] = None
+    # [略过] 多轮对话的参数，已经从字典变成了对象。
     session_params: Optional[SessionParams] = None
 
+    # LoRA 编号。None 表示只用原始模型。
     # LoRA related
     lora_id: Optional[str] = None  # None means just use the base model
 
+    # [略过] 自定义函数，可以在采样前修改 logits。
     # Custom logit processor for advanced sampling control. Must be a serialized instance
     # of `CustomLogitProcessor` in python/sglang/srt/sampling/custom_logit_processor.py
     # Use the processor's `to_str()` method to generate the serialized string.
     custom_logit_processor: Optional[str] = None
+    # [略过] 把某些位置的词向量换成指定的内容。
     # Embedding overrides to place at specific token positions.
     positional_embed_overrides: Optional[PositionalEmbeds] = None
 
+    # [略过] 以下五项用于 PD 分离（阶段 13）。prefill 端的地址。
     # For disaggregated inference
     bootstrap_host: Optional[str] = None
+    # [略过] prefill 端的端口。
     bootstrap_port: Optional[int] = None
+    # [略过] 配对编号，两端靠它认出是同一个请求。
     bootstrap_room: Optional[int] = None
+    # [略过] 配对用的 key。
     bootstrap_pair_key: Optional[str] = None
+    # [略过] decode 端用几张卡做张量并行。
     decode_tp_size: Optional[int] = None
 
+    # 指定由哪一份 DP 副本处理。不指定就自动分配。
     # For DP routing
     routed_dp_rank: Optional[int] = None
+    # [略过] 告诉 decode 端，KV 缓存在 prefill 端的哪一份副本上。
     # For PD disagg — hint telling decode which prefill DP worker has the KV cache
     disagg_prefill_dp_rank: Optional[int] = None
 
+    # 按 key 调度时用，默认的调度策略不看它。
     # Routing key for routing-key schedule policy
     routing_key: Optional[str] = None
+    # 是否需要先思考再回答，只对支持思考的模型有用。
     # Require reasoning for the request (hybrid reasoning model only)
     require_reasoning: bool = False
 
+    # 优先级，开启优先级调度后才有用。
     # Priority for the request
     priority: Optional[int] = None
 
+    # 额外的缓存 key。key 不同的请求，即使 prompt 相同也不共用前缀缓存。
     # Extra cache key for caller-defined request classification.
     extra_key: Optional[str] = None
 
+    # 禁止把这个请求的内容写进日志，用于保护隐私。
     # Whether to disallow logging for this request (e.g. due to ZDR)
     no_logs: bool = False
 
+    # [略过] 内部使用，生成图片时返回字节。
     # (Internal) Whether to return bytes for image generation
     return_bytes: bool = False
+    # [略过] 是否返回熵（模型有多不确定）。
     # Whether to return entropy
     return_entropy: bool = False
 
+    # [略过] 以下三项用于编码器分离部署。是否要等编码好的图像特征。
     need_wait_for_mm_inputs: Optional[bool] = None
+    # [略过] 每个编码器分到多少张图片。
     num_items_assigned: Optional[Dict[Modality, List[int]]] = None
+    # [略过] 有哪些编码器。
     # Encoder URL snapshot frozen at tokenizer-side dispatch time so that
     # encoder_idx assignments stay consistent in the scheduler subprocess.
     # Internal IPC only.
     encoder_urls: Optional[List[str]] = None
 
+    # [略过] 一次给多个条目打分时，条目之间的分隔位置。
     # Pre-computed delimiter indices for multi-item scoring
     multi_item_delimiter_indices: Optional[List[int]] = None
 
+    # [略过] 从哪些 token 的位置读取打分结果。
     # Token positions for setwise pooling readout (CausalLM)
     token_indices_to_pool: Optional[List[int]] = None
 
+    # 各个时间点的记录。先用 pickle 打包，因为它不能直接用 msgpack 序列化。
     # For observability
     # Pickled Optional[Union[APIServerReqTimeStats, DPControllerReqTimeStats]]
     time_stats: Optional[PickleWrapper] = None
 
+    # 缓存隔离标记。标记不同的请求不共用前缀缓存，可以防止不同用户之间互相影响。
     # Cache namespace used to isolate otherwise-identical prefixes.
     cache_salt: Optional[str] = None
 
+    # [略过] 外部调度系统给 KV 缓存的提示。
     # See GenerateReqInput.kv_hints. A defaulted tail field: the Rust server
     # stops emitting at disagg_prefill_dp_rank, so this slot decodes as None
     # from its shorter arrays.
     kv_hints: Optional[KvHintsEnvelope] = None
 
+    # [略过] 流水线并行内部用的标记，由第一段流水线设置。
     # Internal PP control bit, set by PP0 before forwarding the request.
     # Keep tail fields append-only to preserve the positional Rust wire schema.
     pp_prefetch_ticketed: bool = False
+    # [略过] 只返回选中的 token 的概率，还是返回全部候选的概率。
     # Shape of output_token_sampling_logprobs for each output token. This is a
     # defaulted tail field so older IPC senders decode as selected mode.
     sampling_logprobs_mode: SamplingLogprobsMode = "selected"
+    # LoRA 的名字，记录 KV 事件时用来区分。
     # LoRA adapter name; KV events namespace this request's blocks by it.
     lora_name: Optional[str] = None
+    # [略过] 给外部调度系统看的标签，不影响推理。
     # GenerateReqInput.mm_routing_labels split by media type ("image",
     # "video", "audio"). Carried for multimodal inputs assembled in the
     # scheduler (encoder disaggregation). A defaulted tail field, so older
     # IPC senders decode as None.
     mm_routing_labels: Optional[Dict[str, List[str]]] = None
 
+    # 【干什么】发送之前，把不能用 msgpack 直接序列化的字段先打包成字节。
     def wrap_pickle_fields(self):
+        # 多模态特征（含有张量）。
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
+        # 位置向量。
         self.positional_embed_overrides = wrap_object_fields_as_pickle(
             self.positional_embed_overrides
         )
+        # 时间记录。
         self.time_stats = wrap_as_pickle(self.time_stats)
 
+    # 【干什么】收到之后，把上面打包的字段还原。与 wrap_pickle_fields 一一对应。
     def unwrap_pickle_fields(self):
+        # 多模态特征。
         self.mm_inputs = unwrap_object_fields_from_pickle(self.mm_inputs)
+        # 位置向量。
         self.positional_embed_overrides = unwrap_object_fields_from_pickle(
             self.positional_embed_overrides
         )
+        # 时间记录。
         self.time_stats = unwrap_from_pickle(self.time_stats)
 
 
@@ -1866,98 +2543,145 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # finished rows under DETOKENIZER, none under RUST; the field is None when no
     # row carries one, except on an idle TOKENIZER batch, which sends [].
 
+    # 每个请求的结束原因。None 表示还没结束。
     # The finish reason
     finished_reasons: List[Optional[FinishReasonDict]]
+    # 所有请求新增的 token，首尾相连放在一个数组里。
     # All rows' new output ids in row order; row i's are
     # output_ids_flat[output_ids_offsets[i] : output_ids_offsets[i + 1]]
     # (see row_output_ids).
     output_ids_flat: array  # array[int]
+    # 每个请求在上面数组里的起止位置，长度比请求数多 1。
     output_ids_offsets: List[int]
+    # 每个请求的解码参数，只有第一条输出才带，其余是 None。
     # By row, the request's DetokenizeHeader on its first output, else None;
     # the whole field is None when no row carries one.
     detokenize_headers: Optional[List[Optional[DetokenizeHeader]]] = None
 
+    # 每个请求用于思考的 token 数。
     # Token counts
     reasoning_tokens: List[int]
+    # 每个请求到目前为止总共生成了多少个 token。不是本次新增数，所以能用来检查漏收。
     completion_tokens: List[int]
 
+    # 以下是 logprob，没有要求时为空。prompt 部分每个 token 的概率值。
     # Logprobs
     input_token_logprobs_val: TokenLogprobValues
+    # 与上一行对应的 token id。
     input_token_logprobs_idx: TokenLogprobIndices
+    # 生成部分每个 token 的概率值。
     output_token_logprobs_val: TokenLogprobValues
+    # 与上一行对应的 token id。
     output_token_logprobs_idx: TokenLogprobIndices
+    # prompt 部分，每个位置概率最高的几个 token 的概率值。
     input_top_logprobs_val: TopLogprobValues
+    # 与上一行对应的 token id。
     input_top_logprobs_idx: TopLogprobIndices
+    # 生成部分，每个位置概率最高的几个 token 的概率值。
     output_top_logprobs_val: TopLogprobValues
+    # 与上一行对应的 token id。
     output_top_logprobs_idx: TopLogprobIndices
+    # prompt 部分，用户指定的那几个 token 的概率值。
     input_token_ids_logprobs_val: TokenIdsLogprobValues
+    # 与上一行对应的 token id。
     input_token_ids_logprobs_idx: TokenIdsLogprobIndices
+    # 生成部分，用户指定的那几个 token 的概率值。
     output_token_ids_logprobs_val: TokenIdsLogprobValues
+    # 与上一行对应的 token id。
     output_token_ids_logprobs_idx: TokenIdsLogprobIndices
+    # [略过] 每个请求的熵，数值越大表示模型越不确定。
     output_token_entropy_val: Optional[List[Optional[float]]]
+    # [略过] 每一步有哪些候选 token。
     output_token_sampling_mask: Optional[List[Optional[SamplingMaskChunk]]]
 
+    # [略过] 模型内部的隐藏状态，用户要求时才有。
     # Hidden states
     output_hidden_states: OutputHiddenStates
 
+    # [略过] 每个 token 走了哪些 MoE 专家。
     # Per-request routed experts (input + output tokens), shape
     # (token, layer, top_k). DetokenizerManager encodes to base64 into
     # BatchStrOutput; on the skip_tokenizer_init path the scheduler sends this
     # straight to TokenizerManager, which encodes on demand.
     routed_experts: Optional[List[Optional[torch.Tensor]]]
 
+    # [略过] 稀疏注意力选中了哪些位置。
     indexer_topk: Optional[List[Optional[torch.Tensor]]]
 
+    # [略过] 图像等占位 token 在 prompt 里的起始位置。
     # The information of placeholder tokens (e.g., image token)
     # idx is the index of the token in the prompt after expansion.
     # val is the length of padded tokens after expansion.
     placeholder_tokens_idx: Optional[List[Optional[List[int]]]]
+    # [略过] 每段占位 token 有多长。
     placeholder_tokens_val: Optional[List[Optional[List[int]]]]
 
+    # [略过] beam search 的结果；普通请求是 None。
     # Per-item beam carrier; None entries are non-beam items in a mixed
     # batch (the whole field is None when the batch has no beam item).
     beam_search_output: Optional[List[Optional[BeamSearchOutput]]] = None
 
+    # [略过] 每一段输出用的是哪个版本的权重。强化学习中会边推理边换权重。
     weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
+    # [略过] PD 分离时，prefill 端用的权重版本。
     prefill_weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
 
+    # [略过] 采样时用的是训练到第几步的权重。
     # The trainer step id. Used to know which step's weights are used for sampling.
     token_steps: Optional[List[List[int]]] = None
 
+    # [略过] 自定义附加信息，用 pickle 打包。
     # Customized info
     customized_info: Optional[PickleWrapper] = None
+    # 每个请求由哪一份 DP 副本处理。没开 DP 时是 None。
     # DP rank of the scheduler that processed each request
     dp_ranks: Optional[List[Optional[int]]] = None
 
+    # 每个请求的统计信息，例如命中了多少缓存。只在第一条输出、被撤回后的第一条、
+    # 最后一条里带。
     # Per row: the request's stats when due (see RequestOutputStats), else
     # None; None when no row carries any.
     request_stats: Optional[List[Optional[RequestOutputStats]]] = None
 
+    # [略过] 仅 Rust 服务模式：prompt 的 token 数。
     # Rust server mode only: per-step header columns of
     # `RustServer.push_generation`; None otherwise.
     prompt_tokens: Optional[List[int]] = None
+    # [略过] 仅 Rust 服务模式：命中缓存的 token 数。
     cached_tokens: Optional[List[int]] = None
+    # [略过] 仅 Rust 服务模式：图像占的 token 数。
     image_tokens: Optional[List[int]] = None
+    # [略过] 仅 Rust 服务模式：音频占的 token 数。
     audio_tokens: Optional[List[int]] = None
+    # [略过] 仅 Rust 服务模式：视频占的 token 数。
     video_tokens: Optional[List[int]] = None
 
+    # 投机解码：目标模型验证了多少次。没开投机解码时，下面几项都没有意义。
     # Verify count: number of verification forward passes
     spec_verify_ct: Optional[List[int]] = None
+    # 投机解码：总共有多少个草稿 token 被接受。
     # Accepted drafts
     spec_num_correct_drafts: Optional[List[int]] = None
+    # [略过] 投机解码：各步的 block accept 长度之和，个别算法才用。
     spec_num_block_accept_tokens: Optional[List[int]] = None
+    # [略过] 投机解码：各步的长度上限之和，个别算法才用。
     spec_num_cap_tokens: Optional[List[int]] = None
+    # 投机解码：第 k 项 = 有多少步恰好接受了 k 个草稿 token。
     # Acceptance histogram
     spec_correct_drafts_histogram: Optional[List[List[int]]] = None
+    # [略过] 投机解码：第 k 项 = 有多少步的长度上限是 k。
     spec_cap_lens_histogram: Optional[List[List[int]]] = None
 
+    # [略过] prompt 部分前几名的概率值，用压平的数组存放，传输更快。
     # Scheduler-side flat assembly of prompt top logprobs for requests with
     # return_flat_raw_top_logprobs: float32 / int32 [rows, k] arrays plus the
     # leading-null count (see build_flat_top_logprobs_arrays). For such
     # requests the nested input_top_logprobs_val/idx entry is empty. None when
     # no request in the batch uses the flat format.
     input_top_logprobs_val_flat: Optional[List[Optional[np.ndarray]]] = None
+    # [略过] 与上一行对应的 token id。
     input_top_logprobs_idx_flat: Optional[List[Optional[np.ndarray]]] = None
+    # [略过] 开头有几个位置没有概率值，例如第一个 token。
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
 
 
@@ -1970,88 +2694,134 @@ class DetokenizeReleaseReq(BaseReq, kw_only=True):
 # 【关键字段】output_strs[i] 是第 i 个请求新增的文本，可能是空字符串
 #   （例如一个汉字只到了一半）。其余字段大多原样照抄。
 class BatchStrOutput(BaseBatchReq, kw_only=True):
+    # 每个请求的结束原因。None 表示还没结束。
     # The finish reason
     finished_reasons: List[Optional[FinishReasonDict]]
+    # 每个请求这次新增的文本。
     # The output decoded strings
     output_strs: List[str]
+    # 所有请求新增的 token，首尾相连放在一个数组里。
     # See BatchTokenIDOutput.output_ids_flat.
     output_ids_flat: array  # array[int]
+    # 每个请求在上面数组里的起止位置，长度比请求数多 1。
     output_ids_offsets: List[int]
 
+    # 每个请求到目前为止总共生成了多少个 token。不是本次新增数，所以能用来检查漏收。
     # Token counts
     completion_tokens: List[int]
+    # 每个请求用于思考的 token 数。
     reasoning_tokens: List[int]
 
+    # 以下是 logprob，没有要求时为空。prompt 部分每个 token 的概率值。
     # Logprobs
     input_token_logprobs_val: TokenLogprobValues
+    # 与上一行对应的 token id。
     input_token_logprobs_idx: TokenLogprobIndices
+    # 生成部分每个 token 的概率值。
     output_token_logprobs_val: TokenLogprobValues
+    # 与上一行对应的 token id。
     output_token_logprobs_idx: TokenLogprobIndices
+    # prompt 部分，每个位置概率最高的几个 token 的概率值。
     input_top_logprobs_val: TopLogprobValues
+    # 与上一行对应的 token id。
     input_top_logprobs_idx: TopLogprobIndices
+    # 生成部分，每个位置概率最高的几个 token 的概率值。
     output_top_logprobs_val: TopLogprobValues
+    # 与上一行对应的 token id。
     output_top_logprobs_idx: TopLogprobIndices
+    # prompt 部分，用户指定的那几个 token 的概率值。
     input_token_ids_logprobs_val: TokenIdsLogprobValues
+    # 与上一行对应的 token id。
     input_token_ids_logprobs_idx: TokenIdsLogprobIndices
+    # 生成部分，用户指定的那几个 token 的概率值。
     output_token_ids_logprobs_val: TokenIdsLogprobValues
+    # 与上一行对应的 token id。
     output_token_ids_logprobs_idx: TokenIdsLogprobIndices
+    # [略过] 每个请求的熵，数值越大表示模型越不确定。
     output_token_entropy_val: Optional[List[Optional[float]]]
+    # [略过] 每一步有哪些候选 token。
     output_token_sampling_mask: Optional[List[Optional[SamplingMaskChunk]]]
 
+    # [略过] 模型内部的隐藏状态，用户要求时才有。
     # Hidden states
     output_hidden_states: OutputHiddenStates
 
+    # [略过] MoE 专家信息，已经转成 base64 文本。
     # Per-request routed experts, base64-encoded by DetokenizerManager off the
     # tokenizer hot path. Underlying tensor shape is (token, layer, top_k);
     # see BatchTokenIDOutput.routed_experts.
     routed_experts: Optional[List[Optional[str]]]
 
+    # [略过] 稀疏注意力选中的位置，已经转成 base64 文本。
     indexer_topk: Optional[List[Optional[str]]]
 
+    # [略过] 图像等占位 token 在 prompt 里的起始位置。
     # The information of placeholder tokens (e.g., image token)
     # idx is the index of the token in the prompt after expansion.
     # val is the length of padded tokens after expansion.
     placeholder_tokens_idx: Optional[List[Optional[List[int]]]]
+    # [略过] 每段占位 token 有多长。
     placeholder_tokens_val: Optional[List[Optional[List[int]]]]
 
+    # [略过] beam search 的结果；普通请求是 None。
     # Per-item beam carrier; None entries are non-beam items in a mixed
     # batch (the whole field is None when the batch has no beam item).
     beam_search_output: Optional[List[Optional[BeamSearchOutput]]] = None
 
+    # [略过] 每一段输出用的是哪个版本的权重。强化学习中会边推理边换权重。
     weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
+    # [略过] PD 分离时，prefill 端用的权重版本。
     prefill_weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
 
+    # [略过] 采样时用的是训练到第几步的权重。
     # The trainer step id. Used to know which step's weights are used for sampling.
     token_steps: Optional[List[List[int]]] = None
 
+    # [略过] 自定义附加信息，用 pickle 打包。
     # Customized info
     customized_info: Optional[PickleWrapper] = None
+    # 每个请求由哪一份 DP 副本处理。没开 DP 时是 None。
     # DP rank of the scheduler that processed each request
     dp_ranks: Optional[List[Optional[int]]] = None
 
+    # 每个请求的统计信息，例如命中了多少缓存。只在第一条输出、被撤回后的第一条、
+    # 最后一条里带。
     # See BatchTokenIDOutput.request_stats.
     request_stats: Optional[List[Optional[RequestOutputStats]]] = None
 
+    # 投机解码：目标模型验证了多少次。没开投机解码时，下面几项都没有意义。
     # Verify count: number of verification forward passes
     spec_verify_ct: Optional[List[int]] = None
+    # 投机解码：总共有多少个草稿 token 被接受。
     # Accepted drafts
     spec_num_correct_drafts: Optional[List[int]] = None
+    # [略过] 投机解码：各步的 block accept 长度之和，个别算法才用。
     spec_num_block_accept_tokens: Optional[List[int]] = None
+    # [略过] 投机解码：各步的长度上限之和，个别算法才用。
     spec_num_cap_tokens: Optional[List[int]] = None
+    # 投机解码：第 k 项 = 有多少步恰好接受了 k 个草稿 token。
     # Acceptance histogram
     spec_correct_drafts_histogram: Optional[List[List[int]]] = None
+    # [略过] 投机解码：第 k 项 = 有多少步的长度上限是 k。
     spec_cap_lens_histogram: Optional[List[List[int]]] = None
 
+    # [略过] prompt 部分前几名的概率值，用压平的数组存放，传输更快。
     # Detokenizer pass-through for the scheduler-side flat prompt top logprob
     # arrays; see BatchTokenIDOutput.input_top_logprobs_val_flat.
     input_top_logprobs_val_flat: Optional[List[Optional[np.ndarray]]] = None
+    # [略过] 与上一行对应的 token id。
     input_top_logprobs_idx_flat: Optional[List[Optional[np.ndarray]]] = None
+    # [略过] 开头有几个位置没有概率值，例如第一个 token。
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
 
 
+# 【干什么】取出第 i 个请求这次新增的 token。
 def row_output_ids(output: Union[BatchTokenIDOutput, BatchStrOutput], i: int) -> array:
     """Row i's new output ids, sliced from the batch's flat column."""
+    # 起止位置表。
     offsets = output.output_ids_offsets
+    # 切出自己的那一段。
+    # [例] flat=[11,12,21]，offsets=[0,2,3] → i=0 得 [11,12]，i=1 得 [21]
     return output.output_ids_flat[offsets[i] : offsets[i + 1]]
 
 
@@ -2571,21 +3341,31 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
 # [坑] matches 用的是前缀匹配：rid="abc" 会同时取消 "abc" 和 "abc_1"。
 #      这样取消一批请求只需发一条；但自定义 rid 时，不要让一个成为另一个的前缀。
 class AbortReq(BaseReq, kw_only=True):
+    # 是否取消所有请求。
     # Whether to abort all requests
     abort_all: bool = False
+    # 结束原因。调度器主动取消时会填，再发回主进程。
     # The finished reason data (from BaseFinishReason.to_json())
     finished_reason: Optional[FinishReasonDict] = None
+    # 取消的说明文字，可以返回给用户。
     abort_message: Optional[str] = None
+    # [略过] 已生成的内容用的是哪个版本的权重。
     weight_versions: Optional[WeightVersionSpans] = None
+    # [略过] PD 分离时，prefill 端用的权重版本。
     prefill_weight_versions: Optional[WeightVersionSpans] = None
 
+    # 对象创建完后会自动执行。
     def __post_init__(self):
+        # 没有给编号，
         # FIXME: This is a hack to keep the same with the old code
         if self.rid is None:
+            # 就用空字符串，这样 matches 里的 startswith 不会报错。
             self.rid = ""
 
+    # 【干什么】判断某个请求是不是要取消的对象。
     def matches(self, rid: str) -> bool:
         """Whether this abort targets the request `rid`."""
+        # 取消全部，或者编号以 self.rid 开头。
         return self.abort_all or rid.startswith(self.rid)
 
 
@@ -3043,19 +3823,30 @@ def msgpack_decode(data: bytes) -> Any:
     return _maybe_unwrap_pickle(_msgpack_decoder.decode(data))
 
 
+# 【干什么】发送一条消息。调度器和反分词进程用它（同步版）。
+# flags 一般是 0，表示普通发送。
 def sock_send(socket: zmq.Socket, obj: Any, flags: int = 0) -> None:
+    # 默认为 True，走这里。
     if _USE_PICKLE_IPC:
+        # 用 pickle 序列化后发送。
         socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)
+        # 发完就返回。
         return
 
+    # 关闭 pickle 时，改用 msgpack 序列化后发送。
     socket.send(msgpack_encode(obj), flags=flags)
 
 
+# 【干什么】接收一条消息。flags=zmq.NOBLOCK 时不等待，没有消息就抛出 ZMQError。
 def sock_recv(socket: zmq.Socket, flags: int = 0) -> Any:
+    # 默认为 True，走这里。
     if _USE_PICKLE_IPC:
+        # 接收并用 pickle 还原。
         return socket.recv_pyobj(flags=flags)
 
+    # 关闭 pickle 时，先收到原始字节。
     data = socket.recv(flags=flags)
+    # 再用 msgpack 还原成对象。
     return msgpack_decode(data)
 
 
@@ -3067,9 +3858,14 @@ async def async_sock_send(socket: zmq.asyncio.Socket, obj: Any, flags: int = 0) 
     await socket.send(msgpack_encode(obj), flags=flags)
 
 
+# 【干什么】接收一条消息的异步版，主进程用它。等待期间可以处理其他请求。
 async def async_sock_recv(socket: zmq.asyncio.Socket, flags: int = 0) -> Any:
+    # 默认为 True，走这里。
     if _USE_PICKLE_IPC:
+        # await：没有消息时让出执行权。
         return await socket.recv_pyobj(flags=flags)
 
+    # 先收到原始字节。
     data = await socket.recv(flags=flags)
+    # 再还原成对象。
     return msgpack_decode(data)
