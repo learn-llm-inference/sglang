@@ -11,6 +11,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+
+# ============================================================
+# 【这个文件管什么】请求的"前台"：分词、发给调度器、等结果、返回给用户。
+# 【在全局的位置】HTTP / Engine → TokenizerManager → Scheduler
+#                                        ↑______ DetokenizerManager ______|
+# 【对照 nano-vllm】对应 LLMEngine.add_request() 里的分词，加上 generate() 里收集结果。
+#   最大的不同：它是异步的（asyncio），几百个请求可以同时在等，互不阻塞。
+# 【建议阅读顺序】ReqState → TokenizerManager.generate_request → _send_one_request
+#   → _stream_one_response → handle_loop → _handle_batch_output
+# 【第一遍可跳过】多模态、LoRA、权重更新、指标统计、请求转储
+#
+# [图] 两个协程靠 rid_to_state 配合：
+#
+#   generate_request (one per request)       handle_loop (only one)
+#     create ReqState                          recv BatchStrOutput
+#     send to scheduler                        for each rid:
+#     await state.event  <---- event.set() ----  state.out_list.append(...)
+#     yield result
+# ============================================================
 """TokenizerManager is a process that tokenizes the text."""
 
 from __future__ import annotations
@@ -287,6 +306,15 @@ _INCREMENTAL_STREAMING_META_INFO_KEYS = (
 )
 
 
+# 【一句话】一个请求在主进程里的"取件柜"：结果放进来，再按铃通知等待的人。
+# 【谁创建，活多久】_init_req_state 创建；请求结束后从 rid_to_state 里删掉。
+# 【关键字段】
+#   out_list   还没取走的结果
+#   event      铃：有新结果时 set()，取走后 clear()
+#   finished   请求是否已结束
+#   obj        用户的原始请求
+#   text / output_ids  累计到目前的全部输出
+# [对照 nano-vllm] nano-vllm 不需要它：generate() 是同步的，自己一步步跑到结束。
 @dataclasses.dataclass
 class ReqState:
     """Store the state a request."""
@@ -320,6 +348,8 @@ class ReqState:
     text: str = ""
     text_chunks: List[str] = dataclasses.field(default_factory=list)
 
+    # 新文本先攒成小段，要用时才拼起来。每来一个 token 就拼一次完整字符串，
+    # 总开销会随输出长度平方增长。
     def append_text(self, chunk: str):
         if chunk:
             self.text_chunks.append(chunk)
@@ -565,6 +595,9 @@ _MANAGER_OWNED_FIELDS = ("model_path", "served_model_name")
 _SCHEDULER_EXIT_TIMEOUT_SECS = 15
 
 
+# 【一句话】见文件头。
+# 【谁创建，活多久】主进程里一份（默认），与引擎同寿命。
+# [坑] 英文说明写的是 "a process"，但默认情况下它不是独立进程，就在主进程里。
 class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     """TokenizerManager is a process that tokenizes the text."""
 
@@ -788,6 +821,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 f"{model_class.__name__}"
             )
 
+    # 【干什么】建立两条 ZMQ 线：发给调度器、从反分词进程收。
+    # 用的是 zmq.asyncio：等消息时只挂起当前协程，不会卡住整个主进程。
     def init_ipc_channels(self, port_args: PortArgs):
         context = zmq.asyncio.Context(2)
         self.recv_from_detokenizer = get_zmq_socket(
@@ -810,6 +845,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             caller="TokenizerManager",
         )
 
+    # 【干什么】把消息塞进通往调度器的 socket，立刻返回，不等调度器处理。
+    # [略过] tokenizer_ipc_name 只在多个分词进程时有值，用来标明"结果送回哪个进程"。
     def _dispatch_to_scheduler(self, obj: Any) -> None:
         if self.tokenizer_ipc_name is not None:
             stamp_http_worker_ipc(obj, self.tokenizer_ipc_name)
@@ -1020,13 +1057,30 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.sampling_params_class = SamplingParams
         self.signal_handler_class = SignalHandler
 
+    # 【干什么】处理一个请求的全过程：登记 → 分词 → 发送 → 等结果 → 逐段返回。
+    # 【何时被调用】每来一个 HTTP 请求（或 Engine.generate），就有一个协程在跑它。
+    # 【输入 / 输出】异步生成器。流式请求 yield 很多次，非流式只 yield 一次。
+    # 【副作用】往 rid_to_state 里登记；向调度器发消息。
+    #
+    # [图]
+    #   normalize --> _init_req_state --> pause gate --> _tokenize_one_request
+    #                  (register rid)                            |
+    #                                                            v
+    #   yield <-- _stream_one_response <-- wait event <-- _send_one_request
+    #               ^                         ^
+    #               |____ loop if stream _____|
+    #
+    # [对照 nano-vllm] 相当于 add_request() 加上 while not is_finished(): step()。
+    #   区别：这里不驱动调度器，发出去之后只是等。
     async def generate_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         request: Optional[fastapi.Request] = None,
     ):
+        # 第 1 段：确保"收结果"的后台协程已经启动。第一个请求到来时才创建，之后直接返回。
         self.auto_create_handle_loop()
 
+        # 补全参数：没有 rid 的生成一个，判断是单条还是一批，等等。
         # Normalize the request
         obj.normalize_batch_and_arguments()
         self._set_default_priority(obj)
@@ -1040,6 +1094,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "--enable-strict-thinking"
             )
 
+        # [略过] 用户指定要发到哪个 DP 副本时，检查编号是否合法。
         if isinstance(obj, GenerateReqInput) and obj.routed_dp_rank is not None:
             num_dp_ranks = self.elastic_worker_count
             if num_dp_ranks <= 1 and obj.routed_dp_rank == 0:
@@ -1051,6 +1106,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     f"routed_dp_rank={obj.routed_dp_rank} out of range [0, {num_dp_ranks})"
                 )
 
+        # 第 2 段：登记。
+        # [状态] rid_to_state 里多了这个 rid。必须先登记再发送，
+        #        否则结果回来时找不到主人，会被丢掉。
         self._init_req_state(obj, request)
         request_states = {
             rid: self.rid_to_state[rid]
@@ -1059,20 +1117,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         for state in request_states.values():
             state.waiting_at_pause_gate = True
         try:
+            # [略过] 多模态编码器单独部署时用。
             if get_disagg().language_only:
                 self._handle_epd_disaggregation_encode_request(obj)
 
             # Log the request
             self.request_logger.log_received_request(obj, self.tokenizer, request)
 
+            # 第 3 段：引擎被暂停（例如正在换权重）时，新请求停在这里等。
             async with self.is_pause_cond:
                 await self.is_pause_cond.wait_for(lambda: not self.is_pause)
                 for state in request_states.values():
                     state.waiting_at_pause_gate = False
 
+            # [并发] 读写锁：请求拿"读锁"，可以同时有很多个；换权重拿"写锁"，必须等
+            #        已有的请求都做完。这样一个请求不会前半段用旧权重、后半段用新权重。
+            #        例外：引擎已被暂停时，update_weights_from_disk 不拿写锁，直接换。
             async with self.model_update_lock.reader_lock:
                 await self._validate_and_resolve_lora(obj)
 
+                # 第 4 段：分词 → 发送 → 等结果。
                 # Tokenize the request and send it to the scheduler
                 if obj.is_single:
                     tokenized_obj = await self._tokenize_one_request(obj)
@@ -1083,10 +1147,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     async for response in self._wait_one_response(obj, request):
                         yield response
                 else:
+                    # 一批请求：对每条做同样的事，再把结果合起来。
                     async for response in self._handle_batch_request(
                         obj, request, request_states
                     ):
                         yield response
+        # 第 5 段：出错时清理登记信息，否则 rid_to_state 会越积越多。
+        # 还没发出去的直接删；已经发出去的要通知调度器取消，不然它会白算。
         except BaseException:
             # _init_req_state created a rid_to_state entry per (sub-)request up
             # front. The normal remover is the scheduler-response path
@@ -1225,6 +1292,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             input_ids, token_type_ids, input_format, original_batch_size
         )
 
+    # 【干什么】把一条请求变成 TokenizedGenerateReqInput。
+    # 怎么读：纯文本请求只需看：input_ids 有就直接用，没有就调用 _tokenize_texts，
+    #        最后交给 _create_tokenized_object 组装。中间大段都是多模态处理。
     async def _tokenize_one_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -1238,6 +1308,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         is_cross_encoder_request = (
             isinstance(obj, EmbeddingReqInput) and obj.is_cross_encoder_request
         )
+        # 三种输入，优先级从高到低：直接给向量、直接给 token id、给文本。
+        # [略过] 直接给向量时必须关掉前缀缓存：缓存按 token id 匹配，向量没有 id 可比。
         if obj.input_embeds is not None:
             if not get_memory().disable_radix_cache:
                 raise ValueError(
@@ -1986,6 +2058,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         )
 
+    # 【干什么】把分好词的一条请求真正发给调度器。
+    # 【何时被调用】generate_request 分词完成之后。
+    # 【副作用】往 socket 写一条消息；把 ReqState 标记为 dispatched。
+    # 怎么读：去掉多模态和统计，核心只有四步：
+    #          检查是否已取消 → 打包 → _dispatch_to_scheduler → 标记已发送
     async def _send_one_request(
         self,
         tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
@@ -1995,10 +2072,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         dispatched = False
         try:
             prepared_mm_items = (
+                # [略过] 多模态特征的搬运准备，纯文本请求这里没有东西要做。
                 await self.cuda_vmm_feature_transport.prepare_for_dispatch_async(
                     (tokenized_obj.mm_inputs,)
                 )
             )
+            # 分词需要时间，用户可能在这期间就取消了。取消了就不必再发。
+            # [并发] 从这里到真正发送之间没有 await，别的协程插不进来，
+            #        所以不会出现"检查时还没取消，发送前却被取消"的情况。
             if self._skip_dispatch_if_aborted(tokenized_obj.rid):
                 self._cancel_cuda_ipc_features((tokenized_obj,))
                 return
@@ -2011,17 +2092,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     rid_to_state=self.rid_to_state, tokenized_obj=tokenized_obj
                 )
             tokenized_obj = wrap_shm_features(tokenized_obj)
+            # 打包前先留一份 time_stats：下面会把它换成序列化后的字节，
+            # 而主进程之后还要用原来的。
             time_stats = tokenized_obj.time_stats
             tokenized_obj.wrap_pickle_fields()
             self._dispatch_to_scheduler(tokenized_obj)
+            # [状态] ReqState.dispatched: False → True
+            #        作用：之后要取消时，就知道必须通知调度器，不能只在本地删掉。
             self._mark_state_dispatched(tokenized_obj.rid)
             dispatched = True
+            # [略过] 多模态编码器分离部署时用。
             dispatch_ready = self.encoder_dispatch_ready.pop(tokenized_obj.rid, None)
             if dispatch_ready is not None:
                 dispatch_ready.set()
             tokenized_obj.time_stats = time_stats
             tokenized_obj.time_stats.set_api_server_dispatch_finish_time()
         finally:
+            # 没发成功（出错或被取消），归还前面占用的多模态资源。
             if not dispatched:
                 self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared_mm_items)
                 self.positional_embeds_transport.cancel_for_dispatch(prepared_embeds)
@@ -2060,6 +2147,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if tokenized_obj.rid not in aborted_rids
         ]
 
+    # 【干什么】发送前检查：如果用户已经取消，返回 True，不要再发。
+    # [坑] 不检查会怎样：取消消息可能先到调度器，调度器找不到这个请求就忽略了；
+    #      随后请求才到，就会一直跑到结束，没人能取消它。
     def _skip_dispatch_if_aborted(self, rid: str) -> bool:
         """Return True if *rid* was aborted before it could be dispatched.
 
@@ -2090,6 +2180,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     if isinstance(tensor, CudaIpcTensorTransportProxy):
                         pool.cancel_proxy(tensor)
 
+    # 【干什么】记下"这个请求已经在调度器那边了"。
     def _mark_state_dispatched(self, rid: str):
         """Record that *rid* reached the scheduler.
 
@@ -2232,6 +2323,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         task.add_done_callback(self._lora_release_tasks.discard)
         return task
 
+    # 【干什么】找到该请求的 ReqState，返回一个可以逐段取结果的异步生成器。
+    # [坑] 这是普通函数，不是协程：调用时立刻取出 state。
+    #      这样即使 handle_loop 稍后把 rid 从字典里删掉，手里的 state 依然有效。
     def _wait_one_response(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -2246,6 +2340,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._handle_abort_req(AbortReq(rid=obj.rid))
         return self._stream_one_response(obj=obj, state=state, request=request)
 
+    # 【干什么】等铃响 → 取走结果 → 返回，直到请求结束。
+    # 【何时被调用】请求发出之后，由 generate_request 驱动。
+    # 【输入 / 输出】每次 yield 一个字典，里面有 text、output_ids、meta_info。
+    #
+    # [图]
+    #   +--> wait state.event --timeout--> client gone? --yes--> abort, raise
+    #   |          | set                        | no
+    #   |          v                            +------> wait again
+    #   |    take out_list, clear event
+    #   |          |
+    #   |    finished? --yes--> yield, stop
+    #   |          | no
+    #   +--- yield (only if stream)
     async def _stream_one_response(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -2257,6 +2364,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # 0.0 polls on the first output, catching a client lost while queued.
         next_disconnect_poll = 0.0
         while True:
+            # 第 1 段：等结果。
+            # HTTP 请求要带超时地等：到时间醒一次，看看用户是否已断开。
+            # 断开就取消，省下 GPU。
             try:
                 if request is None:
                     # Engine requests have no HTTP client to poll for disconnects.
@@ -2279,12 +2389,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
                 continue
 
+            # 第 2 段：一次取走所有积压的结果。
+            # [并发] 从取走到 clear() 之间没有 await，handle_loop 插不进来，
+            #        所以不会把刚到的新结果连同铃声一起清掉。
             # Drain all pending outputs atomically.
             out_list = state.out_list
             state.out_list = []
             finished = state.finished
             state.event.clear()
 
+            # 第 3 段：积压了多条时怎么处理，取决于输出方式：
+            #   增量（incremental）：每条只含新增部分，必须合并，丢一条就少一段
+            #   累计（默认）        ：每条都含从头到现在的全部，取最后一条就够
             # With incremental streaming, each chunk is a delta — coalesce
             # multiple queued chunks to avoid dropping token ids.
             incremental_stream = is_stream and self.incremental_streaming_output
@@ -2325,6 +2441,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     continue
                 out = build_beam_search_out(out)
 
+            # 第 4 段：请求结束。记日志、处理异常结束，返回最后一次结果。
             if finished:
                 # Record response sent time right before we log finished results and metrics.
                 if not state.time_stats.response_sent_to_client_time:
@@ -2355,6 +2472,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 yield out
                 break
 
+            # 第 5 段：还没结束。顺便查一下用户是否断开，但不必每个 token 都查。
             # is_disconnected() costs an event-loop pass, so poll at most once per wait
             # timeout; StreamingResponse cancels a disconnected stream without polling.
             now = time.monotonic()
@@ -2372,6 +2490,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         f"Request is disconnected from the client side (type 3). Abort request {obj.rid=}"
                     )
 
+            # 流式请求把这一段发出去，然后回到开头继续等；非流式则什么都不返回，继续等。
             if is_stream:
                 # Record response sent time right before we send response.
                 if not state.time_stats.response_sent_to_client_time:
@@ -2804,6 +2923,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         background_tasks.add_task(abort_request)
         return background_tasks
 
+    # 【干什么】启动唯一的后台协程 handle_loop。已启动过就直接返回。
+    # [坑] 为什么不在 __init__ 里启动？协程必须属于某个事件循环，
+    #      而事件循环要等 HTTP 服务或 Engine 跑起来才有，所以拖到第一个请求时。
     def auto_create_handle_loop(self):
         if self.event_loop is not None:
             return
@@ -2829,11 +2951,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             loop.create_task(print_exception_wrapper(self.sigterm_watchdog))
         )
 
+    # 【干什么】后台协程：不停地收结果，分发给各自的请求。
+    # 【何时被调用】第一个请求到来时启动，整个进程只有一个，一直运行。
+    # 【副作用】更新各请求的 ReqState，并唤醒等待它们的协程。
+    #
+    # [图]
+    #   Detokenizer --BatchStrOutput--> handle_loop
+    #                                        |-- _handle_batch_output
+    #                                        |     rid A -> ReqState A -> wake
+    #                                        |     rid B -> ReqState B -> wake
+    #                                        `-- others -> _result_dispatcher
+    #
+    # [对照 nano-vllm] nano-vllm 的 generate() 在主循环里直接收集输出，没有这一层。
     async def handle_loop(self):
         """The event loop that handles requests"""
         while True:
+            # 看门狗用来发现"卡住了"。没有消息时干等是正常的，所以等待期间先让它停止计时。
             with self.soft_watchdog.disable():
                 recv_obj = await async_sock_recv(self.recv_from_detokenizer)
+            # 生成结果走主路径；
+            # 控制命令的回复（例如"缓存已清空"）交给对应的处理函数。
             if isinstance(
                 recv_obj,
                 (BatchStrOutput, BatchEmbeddingOutput, BatchTokenIDOutput),
@@ -2844,6 +2981,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self.last_receive_tstamp = real_time()
             self.soft_watchdog.feed()
 
+    # 【干什么】把一批结果拆开，按 rid 放进各自的 ReqState，再唤醒等待者。
+    # 【何时被调用】handle_loop 每收到一批输出。
+    # 【副作用】更新 ReqState；请求结束时从 rid_to_state 里删除。
+    # 怎么读：函数很长，但每一行（每个请求）只做四件事：
+    #          找 state → 拼 meta_info → 累加输出，生成 out_dict → 放进 out_list 并按铃
     async def _handle_batch_output(
         self,
         recv_obj: Union[
@@ -2858,7 +3000,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             customized_info = None
         pending_notify: dict[str, ReqState] = {}
         batch_notify_size = get_serving().batch_notify_size
+        # [例] rids = ["A", "B"]：第 0 行归 A，第 1 行归 B，其他字段也按同样的行号取。
         for i, rid in enumerate(recv_obj.rids):
+            # 第 1 步：按 rid 找主人。找不到说明请求已被清理（例如用户断开），忽略即可。
             state = self.rid_to_state.get(rid, None)
             if state is None:
                 # Known race: /health_generate pops its rid as soon as ANY message bumps last_receive_tstamp.
@@ -2885,6 +3029,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     index=i,
                 )
 
+            # 第 2 步：拼附加信息：token 数、结束原因、命中缓存多少等。
             # Build meta_info and return value
             meta_info = {
                 "id": rid,
@@ -2983,6 +3128,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if getattr(recv_obj, "dp_ranks", None):
                 meta_info["dp_rank"] = recv_obj.dp_ranks[i]
 
+            # 第 3 步：累加输出，并决定要不要返回、返回什么。
             state.finished = recv_obj.finished_reasons[i] is not None
 
             # Must run after meta_info is fully populated.
@@ -2990,6 +3136,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             if beam_out_dict is not None:
                 out_dict = beam_out_dict
+            # 普通文本生成看这个分支。收到的是新增部分，先并入累计结果，再按请求类型返回：
+            #   流式 + 增量  → 只返回新增部分
+            #   流式 + 累计  → 返回全部（文本先放 None，取的时候再拼，省开销）
+            #   非流式       → 没结束就不返回（out_dict = None）
             elif isinstance(recv_obj, BatchStrOutput):
                 # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
                 is_stream = getattr(state.obj, "stream", False)
@@ -3039,6 +3189,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     out_dict = None
                 if out_dict is not None and state.prompt_token_ids is not None:
                     out_dict["prompt_token_ids"] = state.prompt_token_ids
+            # 跳过分词器的模式：没有文本，其余与上面相同。
             elif isinstance(recv_obj, BatchTokenIDOutput):
                 is_stream = getattr(state.obj, "stream", False)
                 incremental = is_stream and self.incremental_streaming_output
@@ -3141,10 +3292,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         )
                     )
 
+                # [状态] 请求结束，从字典中删除。
+                #        等待的协程手里还握着 state，仍能取到最后的结果。
                 del self.rid_to_state[rid]
 
                 self._release_lora_once(state)
 
+            # 第 4 步：放进取件柜。先攒着不按铃，凑够 batch_notify_size 个（默认 16）
+            # 再一起按，随后 sleep(0) 让出执行权，让被唤醒的协程有机会把结果发给用户。
             if out_dict is not None:
                 state.out_list.append(out_dict)
                 pending_notify[rid] = state
@@ -3162,6 +3317,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if self.crash_dump_folder and state.finished and state.obj.log_metrics:
                 self.record_request_for_crash_dump(state, out_dict)
 
+        # 最后不足一批的，也别忘了按铃。
         # handle_loop awaits next recv immediately
         for s in pending_notify.values():
             s.event.set()
@@ -4116,6 +4272,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 obj.lora_id[i] if isinstance(obj.lora_id, list) else obj.lora_id
             )
 
+    # 【干什么】为请求创建 ReqState，登记到 rid_to_state。一批请求就登记多条。
+    # [坑] rid 重复会直接报错：结果是靠 rid 认领的，重复了就分不清该给谁。
     def _init_req_state(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -4168,6 +4326,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         self.rid_to_state.update(new_states)
 
+    # 【干什么】请求处理中途出错时收尾。
+    #   没发给调度器 → 直接删除登记
+    #   已经发出去   → 通知调度器取消，等它回话后再由正常流程删除
     def _release_req_states_on_failure(self, request_states: Dict[str, ReqState]):
         """Release rid_to_state entries created for a failed handler.
 
