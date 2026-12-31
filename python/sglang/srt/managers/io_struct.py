@@ -149,16 +149,22 @@ class BaseBatchReq(msgspec.Struct, tag=True, kw_only=True, array_like=True):
         return msgspec_struct_pydantic_core_schema(cls, handler)
 
 
+# [略过] 图片处理失败时的错误信息，只影响这一条请求。
 class MMInputsProcessError(msgspec.Struct, frozen=True):
     """Request-local multimodal input failure produced after tokenizer fanout."""
 
+    # 错误说明。
     message: str
 
 
+# [略过] beam search（同时保留多个候选答案的搜索方式）的结果。
 class BeamSearchOutput(BaseBatchReq, kw_only=True):
+    # 所有候选答案。
     sequences: List[BeamSearchSequence]
 
 
+# 【干什么】把 msgpack 传不了的对象先转成一段字节，再装进来。
+# 只有关闭 pickle 传输时才会用到，默认用不到。
 class PickleWrapper(msgspec.Struct, tag=True, array_like=True):
     """Wraps an arbitrary Python object as pickle-serialized bytes for msgpack IPC.
 
@@ -169,26 +175,34 @@ class PickleWrapper(msgspec.Struct, tag=True, array_like=True):
     and this class is not used on the wire.
     """
 
+    # 转换后的字节。
     data: bytes
 
 
+# 【干什么】多轮对话的参数：接着哪个会话、从哪里接。
+# [例] 历史有 100 个 token，offset=80，新输入 5 个 → 保留前 80 个，再接上新的 5 个。
 # Parameters for a session
 class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
+    # 会话编号。
     # The session identifier. Used by the scheduler to look up or create the
     # Session object that groups all requests in a multi-turn conversation.
     id: Optional[str] = None
+    # 接着会话里的哪一轮。不填时，流式会话接最近一轮。
     # A request identifier *within* the session: the turn to continue from. A
     # non-streaming session keeps every turn by rid, so a new turn may continue
     # from any of them. When None, a streaming session continues from its
     # latest turn and a non-streaming one starts with no history.
     rid: Optional[str] = None
+    # 从历史的第几个 token 处接上新内容。不填就接在末尾。
     # Token-level insertion point. When set, the new request's tokens are
     # spliced into the accumulated context at this position instead of being
     # appended at the end (i.e. ``context[:offset] + new_tokens``).
     offset: Optional[int] = None
+    # [略过] 已经不支持。保留它是为了不打乱后面字段的顺序。
     # Unsupported: a request that sets it is rejected. The field keeps the
     # positional (array_like) wire layout of the fields after it.
     replace: Optional[bool] = None
+    # 是否丢掉上一轮模型的输出，只保留输入。
     # When True, the previous request's generated output tokens are excluded
     # from the accumulated context so the new turn sees only the original input.
     # Not supported in streaming sessions.
@@ -216,30 +230,48 @@ MultimodalDataInputFormat = Union[
 MAX_MM_ROUTING_LABEL_BYTES = 128
 
 
+# 【干什么】数一条请求里一共有几个图片、视频和音频。
 def _mm_input_count(*media) -> int:
     """Media inputs in one request's image, video and audio data."""
+    # 计数。
     count = 0
+    # 依次看图片、视频、音频。
     for data in media:
+        # 是列表。
         if isinstance(data, list):
+            # 数里面不是 None 的有几个。
             count += sum(item is not None for item in data)
+        # 只有一个。
         elif data is not None:
+            # 加 1。
             count += 1
+    # 返回总数。
     return count
 
 
+# [略过] 【干什么】检查路由标签：每个图片或音视频要有一个，而且不能太长。
 def _check_mm_routing_labels(labels, field_name: str, input_count: int) -> None:
     """Require one string per media input, each at most MAX_MM_ROUTING_LABEL_BYTES."""
+    # 必须是列表。
     if not isinstance(labels, list):
+        # 报错。
         raise ValueError(f"{field_name} must be a list of strings")
+    # 数量要一致。
     if len(labels) != input_count:
+        # 报错。
         raise ValueError(
             f"{field_name} has {len(labels)} labels for {input_count} "
             "image, video and audio inputs"
         )
+    # 逐个检查。
     for label in labels:
+        # 必须是字符串。
         if not isinstance(label, str):
+            # 报错。
             raise ValueError(f"{field_name} must contain only strings")
+        # 按字节算长度，一个汉字占 3 个字节。
         if len(label.encode("utf-8")) > MAX_MM_ROUTING_LABEL_BYTES:
+            # 报错。
             raise ValueError(
                 f"{field_name} has a label longer than "
                 f"{MAX_MM_ROUTING_LABEL_BYTES} bytes"
@@ -2038,32 +2070,49 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
         self.time_stats = unwrap_from_pickle(self.time_stats)
 
 
+# 【一句话】一批分好词的生成请求，合成一条消息发给调度器。
+# 下面三个方法让它用起来像一个列表：len(x)、x[i]、for req in x。
 class BatchTokenizedGenerateReqInput(BaseBatchReq, kw_only=True):
+    # 这一批的所有请求。
     # The batch of tokenized requests
     # Routing for request i is batch[i].http_worker_ipc, not http_worker_ipcs[i].
     batch: List[TokenizedGenerateReqInput]
 
+    # len(x)：有几条请求。
     def __len__(self):
+        # 直接返回列表的长度。
         return len(self.batch)
 
+    # x[i]：取第 i 条。
     def __getitem__(self, i):
+        # 从列表里取。
         return self.batch[i]
 
+    # for req in x：逐条遍历。
     def __iter__(self):
+        # 交给列表。
         return iter(self.batch)
 
 
+# 【一句话】用户的"向量请求"，和 GenerateReqInput 对应。
+# 【谁创建，活多久】Engine.encode 或 HTTP 接口创建，请求结束后丢弃。
+# 区别：不生成 token，只要模型最后的向量，所以没有 logprob、流式等字段。
 @dataclass
 class EmbeddingReqInput:
+    # 请求编号。不填就自动生成；一批请求只填一个时，会加上序号。
     # Request ID(s). If omitted, generated during normalization. For batch
     # requests, a string is expanded to per-item IDs using it as a prefix.
     rid: Optional[Union[str, List[str]]] = field(default=None, kw_only=True)
+    # 文本。一条、一批，或重排序用的（问题，文档）对。
     # The input prompt. It can be a single prompt or a batch of prompts.
     text: Optional[Union[List[List[str]], List[str], str]] = None
+    # 直接给 token id，和 text 二选一。
     # The token ids for text; one can either specify text or input_ids.
     input_ids: Optional[Union[List[List[int]], List[int]]] = None
+    # 为了和生成请求保持一致而保留，不使用。
     # Dummy input embeds for compatibility
     input_embeds: Optional[Union[List[List[List[float]]], List[List[float]]]] = None
+    # 图片，可以是文件名、网址或 base64。
     # The image input. It can be an image instance, file name, URL, or base64 encoded string.
     # Can be formatted as:
     # - Single image for a single request
@@ -2071,12 +2120,16 @@ class EmbeddingReqInput:
     # - List of lists of images (multiple images per request)
     # See also python/sglang/srt/utils.py:load_image for more details.
     image_data: Optional[MultimodalDataInputFormat] = None
+    # 视频，格式同上。
     # The video input. Like image data, it can be a file name, a url, or base64 encoded string.
     video_data: Optional[MultimodalDataInputFormat] = None
+    # 音频，格式同上。
     # The audio input. Like image data, it can be a file name, a url, or base64 encoded string.
     audio_data: Optional[MultimodalDataInputFormat] = None
+    # [略过] 占位 token 的 id。
     # Placeholder token ID used to locate embedding override positions in input token IDs.
     embed_override_token_id: Optional[int] = None
+    # [略过] 要替换到占位 token 位置的向量。
     # Unresolved embedding overrides: per-input list of tensors.
     # Position resolution happens in the tokenizer manager after tokenization.
     # Shape: [num_inputs][num_replacements] where each entry is a torch.Tensor of [hidden_size].
@@ -2084,80 +2137,115 @@ class EmbeddingReqInput:
     # Runtime type: Optional[List[Optional[List[torch.Tensor]]]]
     # Typed as Any to avoid Pydantic/FastAPI schema errors (contains torch.Tensor).
     embed_overrides: Any = None
+    # 向量请求不采样。这里只会用到 max_new_tokens=0。
     # Dummy sampling params for compatibility
     sampling_params: Optional[Union[List[Dict[str, Any]], Dict[str, Any]]] = None
+    # 是否计入指标。健康检查的请求会设成 False。
     # Whether to log metrics for this request (e.g. health_generate calls do not log metrics)
     log_metrics: bool = True
+    # [略过] 输入的类型：单图、多图或视频。
     # The modalities of the image data [image, multi-images, video]
     modalities: Optional[List[str]] = None
+    # 是否是重排序请求。
     # For cross-encoder requests
     is_cross_encoder_request: bool = False
+    # 用哪个 LoRA。不用就是 None。
     # The path to the LoRA adaptors
     lora_path: Optional[Union[List[Optional[str]], str]] = None
+    # 内部编号，由 TokenizerManager 生成。
     # The uid of LoRA adaptors, should be initialized by tokenizer manager
     lora_id: Optional[Union[List[Optional[str]], str]] = None
+    # [略过] 已经算好位置的替换向量。
     # Resolved embedding overrides with positions (set by tokenizer manager or score mixin).
     # Runtime type: Optional[Union[PositionalEmbeds, List[Optional[PositionalEmbeds]]]]
     positional_embed_overrides: Any = None
+    # 按 key 调度时用，默认的调度策略不看它。
     # Routing key for routing-key schedule policy
     routing_key: Optional[str] = None
+    # [略过] 多个分词进程时，结果该送回哪一个。由内部填写。
     # Internal IPC endpoint of the HTTP/tokenizer worker that owns this request.
     # Used to route outputs back in multi-tokenizer mode.
     http_worker_ipc: Optional[str] = field(default=None, kw_only=True)
 
+    # 是否为后台任务。后台任务不会因为用户断开连接而取消。
     # For background responses (OpenAI responses API)
     background: bool = False
 
+    # 优先级，开启优先级调度后才有用。
     # Priority for the request
     priority: Optional[int] = None
 
+    # 只保留向量的前多少维。
     # The number of dimensions the resulting output embeddings should have. It is applicable for Matryoshka Embeddings.
     dimensions: Optional[int] = None
+    # 返回格式：浮点数列表（默认）或张量。
     # "float" (default / None) returns list[float]; "tensor" returns the raw
     # torch.Tensor at the engine's native compute dtype.
     encoding_format: Optional[str] = None
+    # 是否返回池化后的隐藏状态。
     # Whether to return pooled hidden states (pre-head transformer output)
     return_pooled_hidden_states: bool = False
+    # 是否返回 prompt 的 token id。
     # Whether to return prompt token IDs without computing logprobs
     return_prompt_token_ids: bool = False
 
+    # [略过] 链路追踪用的外部信息。
     # Propagates trace context via Engine.encode/async_encode
     external_trace_header: Optional[Dict[str, Any]] = None
+    # 收到请求的时间，不填就用当前时间。
     received_time: Optional[float] = None
 
+    # [略过] 一次给多个条目打分时，条目之间的分隔位置。
     # Pre-computed delimiter indices for multi-item scoring.
     # Batch-level: List[List[int]] (one per request). After __getitem__: List[int].
     multi_item_delimiter_indices: Optional[Union[List[List[int]], List[int]]] = None
 
+    # [略过] 从哪些 token 的位置读取打分结果。
     # Token positions the pooler reads out AT (head / hidden states), instead of
     # the default LAST/CLS pooling. Generic multi-position primitive (setwise
     # scoring today). Unlike MIS, pooling is AT the position (no delimiter - 1).
     # Batch-level: List[List[int]] (one per request). After __getitem__: List[int].
     token_indices_to_pool: Optional[Union[List[List[int]], List[int]]] = None
 
+    # [略过] 决策类模型要打分的片段。
     # Question and option spans that a Clef checkpoint's joint schema head
     # scores, as packed by layers.joint_schema_head.pack_decision_layout.
     # Batch-level: List[List[int]] (one per request). After __getitem__: List[int].
     decision_layout: Optional[Union[List[List[int]], List[int]]] = None
 
+    # 【干什么】换一个新的请求编号。
     def regenerate_rid(self):
         """Generate a new request ID and return it."""
+        # 是一批。
         if isinstance(self.rid, list):
+            # 每条换一个新的。
             self.rid = [uuid.uuid4().hex for _ in range(len(self.rid))]
+        # 是单条。
         else:
+            # 换一个新的。
             self.rid = uuid.uuid4().hex
+        # 返回新编号。
         return self.rid
 
+    # 【干什么】检查一批里的编号有没有重复。重复的话，结果回来时分不清是谁的。
     def _validate_rid_uniqueness(self):
         """Validate that request IDs within a batch are unique."""
+        # 去重后数量变少了，说明有重复。
         if isinstance(self.rid, list) and len(set(self.rid)) != len(self.rid):
+            # 统计每个编号出现几次。
             counts = Counter(self.rid)
+            # 找出出现多次的。
             duplicates = [rid for rid, count in counts.items() if count > 1]
+            # 报错并列出来。
             raise ValueError(
                 f"Duplicate request IDs detected within the request: {duplicates}"
             )
 
+    # 【干什么】检查输入，算出有几条请求，补上默认值。
+    # 和 GenerateReqInput 的同名方法做的事一样，只是字段少一些。
+    # 流程：检查有没有输入 → 判断单条还是一批 → 补上编号和采样参数
     def normalize_batch_and_arguments(self):
+        # 什么输入都没有。
         # at least one of text, input_ids, image, video, or audio should be provided
         if (
             self.text is None
@@ -2166,32 +2254,51 @@ class EmbeddingReqInput:
             and self.video_data is None
             and self.audio_data is None
         ):
+            # 报错。
             raise ValueError(
                 "At least one of text, input_ids, image, video, or audio should be provided"
             )
 
+        # 文本和 token id 都给了。
         # text and input_ids cannot be provided at the same time
         if self.text is not None and self.input_ids is not None:
+            # 报错，不知道该用哪个。
             raise ValueError("text and input_ids cannot be provided at the same time")
 
+        # 先设初值：几条请求。
         # Derive the batch size
         self.batch_size = 0
+        # 先设初值：是不是单条。
         self.is_single = True
 
+        # 给了文本。
         # check the batch size of text
         if self.text is not None:
+            # 是列表，说明是一批。
             if isinstance(self.text, list):
+                # 列表多长就是几条。
                 self.batch_size = len(self.text)
+                # 不是单条。
                 self.is_single = False
+            # 是一个字符串。
             else:
+                # 一条。
                 self.batch_size = 1
+        # 给了 token id。
         elif self.input_ids is not None:
+            # 里面还是列表，说明是一批。
             if isinstance(self.input_ids[0], list):
+                # 列表多长就是几条。
                 self.batch_size = len(self.input_ids)
+                # 不是单条。
                 self.is_single = False
+            # 是一串数字。
             else:
+                # 一条。
                 self.batch_size = 1
+        # 只给了图片或音视频。
         else:
+            # 取出第一个不为空的。
             # Without text, a flat media list is one request carrying all items
             # (the HF processor reading); only a list of per-request lists is a batch.
             media = next(
@@ -2199,118 +2306,187 @@ class EmbeddingReqInput:
                 for data in (self.image_data, self.video_data, self.audio_data)
                 if data is not None
             )
+            # [坑] 只有"列表的列表"才算一批。[图1, 图2] 是一条请求带两张图。
             if (
                 isinstance(media, list)
                 and len(media) > 0
                 and all(isinstance(item, list) for item in media)
             ):
+                # 外层多长就是几条。
                 self.batch_size = len(media)
+                # 不是单条。
                 self.is_single = False
+            # 其余情况。
             else:
+                # 一条。
                 self.batch_size = 1
+                # 是单条。
                 self.is_single = True
 
+        # 是一批。
         if not self.is_single:
+            # 检查图片等的数量是否对得上。
             self._validate_mm_batch_lengths()
 
+        # 单条：补默认值。
         # Fill in default arguments
         if self.is_single:
+            # 没有编号。
             if self.rid is None:
+                # 自动生成。
                 self.rid = uuid.uuid4().hex
+            # 编号不是字符串。
             elif not isinstance(self.rid, str):
+                # 报错。
                 raise ValueError("rid should be a string for a single request.")
+            # 没有采样参数。
             if self.sampling_params is None:
+                # 用空字典。
                 self.sampling_params = {}
+            # 有采样参数。
             else:
+                # 复制一份，不修改用户传进来的字典。
                 self.sampling_params = self.sampling_params.copy()
+            # 不生成任何 token。
             self.sampling_params["max_new_tokens"] = 0
+        # 一批：补默认值。
         else:
+            # 没有编号。
             if self.rid is None:
+                # 每条生成一个。
                 self.rid = [uuid.uuid4().hex for _ in range(self.batch_size)]
+            # 只给了一个编号。
             elif isinstance(self.rid, str):
+                # 加上序号，每条一个。
                 self.rid = expand_base_rid(self.rid, self.batch_size)
+            # 给了列表。
             else:
+                # 确认确实是列表。
                 assert isinstance(self.rid, list), "The rid should be a list."
 
+            # 没有采样参数。
             if self.sampling_params is None:
+                # 每条一个空字典。
                 self.sampling_params = [{} for _ in range(self.batch_size)]
+            # 只给了一份。
             elif isinstance(self.sampling_params, dict):
+                # 每条复制一份。
                 self.sampling_params = [
                     self.sampling_params.copy() for _ in range(self.batch_size)
                 ]
+            # 每条都给了。
             else:
+                # 各自复制一份。
                 self.sampling_params = [
                     params.copy() for params in self.sampling_params
                 ]
+            # 逐条处理。
             for i in range(self.batch_size):
+                # 不生成任何 token。
                 self.sampling_params[i]["max_new_tokens"] = 0
 
+            # LoRA 也变成每条一个。
             self._normalize_lora_paths(self.batch_size)
 
+        # 清掉以前拆分好的子请求，因为内容可能变了。
         self.__dict__.pop("_sub_obj_cache", None)
+        # 检查编号有没有重复。
         self._validate_rid_uniqueness()
 
+    # 【干什么】一批请求时，检查图片等列表的长度是否等于请求数。
     def _validate_mm_batch_lengths(self):
+        # 依次检查三种类型。
         # A scalar media item is broadcast to every request; a list is per-request.
         for field_name, data in (
             ("image_data", self.image_data),
             ("video_data", self.video_data),
             ("audio_data", self.audio_data),
         ):
+            # 是列表，但长度不对。
             if isinstance(data, list) and len(data) != self.batch_size:
+                # 报错。
                 raise ValueError(
                     f"{field_name} has {len(data)} entries but the batch has "
                     f"{self.batch_size} requests; pass one entry (or None) per request."
                 )
 
+    # 【干什么】把 LoRA 变成"每条请求一个"的列表。
     def _normalize_lora_paths(self, num):
         """Normalize LoRA paths for batch processing."""
+        # 用了 LoRA。
         if self.lora_path is not None:
+            # 只给了一个。
             if isinstance(self.lora_path, str):
+                # 所有请求都用它。
                 self.lora_path = [self.lora_path] * num
+            # 给了列表。
             elif isinstance(self.lora_path, list):
+                # 长度不对。
                 if len(self.lora_path) != num:
+                    # 报错。
                     raise ValueError(
                         f"lora_path list length ({len(self.lora_path)}) must match batch size ({num})"
                     )
+            # 其他类型。
             else:
+                # 报错。
                 raise ValueError("lora_path should be a list or a string.")
 
+    # 【干什么】有没有图片、视频或音频。
     def contains_mm_input(self) -> bool:
+        # 有任意一种就是 True。
         return (
             has_valid_data(self.image_data)
             or has_valid_data(self.video_data)
             or has_valid_data(self.audio_data)
         )
 
+    # [略过] 【干什么】取出第 i 条请求的替换向量。
     def _get_positional_embed_overrides_item(
+        # 第几条。
         self, i: int
     ) -> Optional[PositionalEmbeds]:
         """Extract the i-th item from positional_embed_overrides."""
+        # 没有。
         if self.positional_embed_overrides is None:
+            # 返回 None。
             return None
+        # 整批共用一份。
         if isinstance(self.positional_embed_overrides, PositionalEmbeds):
+            # 返回这一份。
             return self.positional_embed_overrides
+        # 每条一份，取第 i 份。
         return self.positional_embed_overrides[i]
 
+    # 【干什么】obj[i]：从一批里拆出第 i 条，变成独立的请求。
+    # [坑] 拆出来的对象会存起来，保证每次 obj[i] 都是同一个。
+    #      因为别处会往上面写东西（例如 lora_id），每次新建就会丢失。
     def __getitem__(self, i):
+        # 取出存放子请求的字典，第一次时新建。
         # Cache sub-objects so that repeated obj[i] calls return the same instance.
         cache = self.__dict__.setdefault("_sub_obj_cache", {})
+        # 以前拆过。
         if i in cache:
+            # 直接返回。
             return cache[i]
 
+        # 图片：是列表就取第 i 项，否则所有请求共用。
         # Lengths were checked in _validate_mm_batch_lengths; scalars broadcast.
         image_item = (
             self.image_data[i] if isinstance(self.image_data, list) else self.image_data
         )
+        # 视频，同样处理。
         video_item = (
             self.video_data[i] if isinstance(self.video_data, list) else self.video_data
         )
+        # 音频，同样处理。
         audio_item = (
             self.audio_data[i] if isinstance(self.audio_data, list) else self.audio_data
         )
 
+        # 重排序请求。
         if self.is_cross_encoder_request:
+            # 创建单条请求。每条共用的字段直接照搬，每条不同的字段取第 i 项。
             sub = EmbeddingReqInput(
                 rid=self.rid[i],
                 text=[self.text[i]] if self.text is not None else None,
@@ -2335,7 +2511,9 @@ class EmbeddingReqInput:
                     else None
                 ),
             )
+        # 普通向量请求。
         else:
+            # 创建单条请求，规则同上，字段多一些。
             sub = EmbeddingReqInput(
                 rid=self.rid[i],
                 text=self.text[i] if self.text is not None else None,
@@ -2377,73 +2555,111 @@ class EmbeddingReqInput:
                     else None
                 ),
             )
+        # 存起来。
         cache[i] = sub
+        # 返回。
         return sub
 
 
+# 【一句话】分好词的向量请求，由主进程发给调度器。
+# 【谁创建，活多久】_create_tokenized_object 创建，调度器收到后转成 Req。
 class TokenizedEmbeddingReqInput(BaseReq, kw_only=True):
+    # 原文。
     input_text: Optional[Union[str, List[Union[str, List[str]]]]]
+    # token id，64 位整数数组。
     # The input token ids
     input_ids: Optional[array]  # array[int]
+    # 处理好的图片等输入。
     # The multimodal inputs
     mm_inputs: Optional[MultimodalProcessorOutput]
+    # 句子编号，区分问题和文档。
     # The token type ids
     token_type_ids: Optional[List[int]]
+    # 采样参数，只会用到 max_new_tokens=0。
     # Dummy sampling params for compatibility
     sampling_params: SamplingParams
+    # LoRA 的内部编号，None 表示用原模型。
     # LoRA related
     lora_id: Optional[str] = None  # None means just use the base model
+    # [略过] 替换用的向量和位置。
     # Embedding overrides to place at specific token positions.
     positional_embed_overrides: Optional[PositionalEmbeds] = None
+    # 指定由哪一份 DP 副本处理。不指定就自动分配。
     # For DP routing
     routed_dp_rank: Optional[int] = None
+    # 优先级，开启优先级调度后才有用。
     # Priority for the request
     priority: Optional[int] = None
+    # 只保留向量的前多少维。
     # The number of dimensions the resulting output embeddings should have. It is applicable for Matryoshka Embeddings.
     dimensions: Optional[int] = None
+    # 返回格式。
     # Encoding format for the returned embedding. See EmbeddingReqInput.
     encoding_format: Optional[str] = None
+    # 是否返回池化后的隐藏状态。
     # Whether to return pooled hidden states (pre-head transformer output)
     return_pooled_hidden_states: bool = False
+    # [略过] 一次给多个条目打分时，条目之间的分隔位置。
     # Pre-computed delimiter indices for multi-item scoring
     multi_item_delimiter_indices: Optional[List[int]] = None
+    # [略过] 从哪些 token 的位置读取打分结果。
     # Token positions for setwise pooling readout
     token_indices_to_pool: Optional[List[int]] = None
+    # [略过] 决策类模型要打分的片段。
     # Question and option spans for a joint schema head
     decision_layout: Optional[List[int]] = None
+    # 各个时间点的统计。
     # For observability
     # Pickled Optional[Union[APIServerReqTimeStats, DPControllerReqTimeStats]]
     time_stats: Optional[PickleWrapper] = None
+    # LoRA 的名字。
     # LoRA adapter name; KV events namespace this request's blocks by it.
     lora_name: Optional[str] = None
 
+    # 【干什么】发送前，把 msgpack 传不了的字段转成字节。默认用 pickle 传输，
+    # 什么也不做。
     def wrap_pickle_fields(self):
+        # 图片等输入。
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
+        # 替换用的向量。
         self.positional_embed_overrides = wrap_object_fields_as_pickle(
             self.positional_embed_overrides
         )
+        # 时间统计。
         self.time_stats = wrap_as_pickle(self.time_stats)
 
+    # 【干什么】收到后还原，和上一个函数相反。
     def unwrap_pickle_fields(self):
+        # 图片等输入。
         self.mm_inputs = unwrap_object_fields_from_pickle(self.mm_inputs)
+        # 替换用的向量。
         self.positional_embed_overrides = unwrap_object_fields_from_pickle(
             self.positional_embed_overrides
         )
+        # 时间统计。
         self.time_stats = unwrap_from_pickle(self.time_stats)
 
 
+# 【一句话】一批分好词的向量请求，合成一条消息发出。
 class BatchTokenizedEmbeddingReqInput(BaseBatchReq, kw_only=True):
+    # 这一批的所有请求。
     # The batch of tokenized embedding requests
     # Routing for request i is batch[i].http_worker_ipc, not http_worker_ipcs[i].
     batch: List[TokenizedEmbeddingReqInput]
 
+    # len(x)：有几条请求。
     def __len__(self):
+        # 直接返回列表的长度。
         return len(self.batch)
 
+    # x[i]：取第 i 条。
     def __getitem__(self, i):
+        # 从列表里取。
         return self.batch[i]
 
+    # for req in x：逐条遍历。
     def __iter__(self):
+        # 交给列表。
         return iter(self.batch)
 
 
@@ -2463,6 +2679,7 @@ CachedTokensDetails = Dict[str, Union[int, str]]
 FinishReasonDict = Dict[str, Optional[Union[str, int, List[int]]]]
 
 
+# 【干什么】一条请求的统计数据。这些值很少变化，所以不是每次都发，省掉传输开销。
 class RequestOutputStats(
     msgspec.Struct, frozen=True, kw_only=True, array_like=True, gc=False
 ):
@@ -2470,18 +2687,29 @@ class RequestOutputStats(
     first output, its first after each retraction, and its finished row; a value
     that changes at any other time shows only on the finished output."""
 
+    # 输入有多少个 token。
     prompt_tokens: int
+    # 其中多少个命中了前缀缓存，不用重新计算。
     cached_tokens: int
+    # [略过] 命中的缓存分别来自哪一级（显存、内存等）。
     cached_tokens_details: Optional[CachedTokensDetails]
+    # 被撤回过几次（显存不够时，退回等待队列）。
     retraction_count: int
+    # 图片占了多少个 token。
     image_tokens: int
+    # 音频占了多少个 token。
     audio_tokens: int
+    # 视频占了多少个 token。
     video_tokens: int
+    # 调度器记录的各个时间点。没开指标统计时是 None。
     # None when metrics are off, for embedding, or when the request's own are off.
     time_stats: Optional[SchedulerOutputTimeStats]
 
 
+# 【干什么】检查"每个位置前 k 名"的数据能不能压平，返回（开头空了几行，k）。
+# [例] [None, [a,b], [c,d]] → (1, 2)：开头 1 行是空的，之后每行 2 个
 def flat_top_logprobs_layout(
+    # 每个位置的概率，以及期望的 k。
     top_logprobs_val: List[Optional[List[float]]], top_logprobs_num: int
 ) -> Tuple[int, int]:
     """(null_prefix, k) of nested per-position top logprob rows in the flat format.
@@ -2489,25 +2717,39 @@ def flat_top_logprobs_layout(
     Raises ValueError when the rows are not representable by (shape,
     null_prefix): interior nulls or ragged k, e.g. multi-item scoring.
     """
+    # 一共几行。
     num_rows = len(top_logprobs_val)
+    # 开头有几行是空的。
     null_prefix = 0
+    # 从头数，直到遇到有内容的一行。
     while null_prefix < num_rows and not top_logprobs_val[null_prefix]:
+        # 加 1。
         null_prefix += 1
+    # 去掉开头的空行。
     val_rows = top_logprobs_val[null_prefix:]
+    # 以第一行的长度为准；没有任何内容时用期望值。
     k = len(val_rows[0]) if val_rows else top_logprobs_num
+    # 检查剩下的每一行。
     for offset, row in enumerate(val_rows):
+        # 中间有空行，或者长度不一样，就没法用一个形状来描述。
         if row is None or len(row) != k:
+            # 报错。
             raise ValueError(
                 "Flat top logprobs require rectangular rows with nulls only in "
                 f"the leading prefix; row {null_prefix + offset} "
                 f"has {None if row is None else len(row)} entries (expected {k})."
             )
+    # 返回。
     return null_prefix, k
 
 
+# 【干什么】把嵌套列表变成二维 numpy 数组。
 def build_flat_top_logprobs_arrays(
+    # 每个位置的概率。
     top_logprobs_val: List[Optional[List[float]]],
+    # 每个位置的 token id。
     top_logprobs_idx: List[Optional[List[int]]],
+    # 每个位置有几名。
     top_logprobs_num: int,
 ) -> Tuple[np.ndarray, np.ndarray, int]:
     """Convert nested per-position top logprob rows (prompt or output) into
@@ -2518,11 +2760,17 @@ def build_flat_top_logprobs_arrays(
     excluded from the arrays; see `flat_top_logprobs_layout` for the rows
     that raise ValueError.
     """
+    # 先检查能不能压平。
     null_prefix, k = flat_top_logprobs_layout(top_logprobs_val, top_logprobs_num)
+    # 概率：去掉开头的空行。
     val_rows = top_logprobs_val[null_prefix:]
+    # token id：去掉同样多的行。
     idx_rows = top_logprobs_idx[null_prefix:]
+    # 变成数组。reshape 保证没有数据时形状也是 (0, k)。
     val_arr = np.asarray(val_rows, dtype=np.float32).reshape(len(val_rows), k)
+    # 同上。
     idx_arr = np.asarray(idx_rows, dtype=np.int32).reshape(len(idx_rows), k)
+    # 返回两个数组，以及空了几行。
     return val_arr, idx_arr, null_prefix
 
 
@@ -2685,6 +2933,8 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
 
 
+# 【干什么】通知 detokenizer 忘掉一条请求。
+# 请求在排队时就被取消，不会再有"最后一段输出"，要单独通知它清理。
 class DetokenizeReleaseReq(BaseReq, kw_only=True):
     """Drops the detokenizer's state of a request that ended outside the output
     stream; sent on the output socket, so it follows the request's last row."""
@@ -2825,30 +3075,48 @@ def row_output_ids(output: Union[BatchTokenIDOutput, BatchStrOutput], i: int) ->
     return output.output_ids_flat[offsets[i] : offsets[i + 1]]
 
 
+# 【干什么】把多条请求的 token id 接成一个长数组，再用另一个列表记录每条的边界。
+# [例] [[5,6],[7]] → 数组 [5,6,7]，边界 [0,2,3]
+#      第 i 条 = 数组[边界[i] : 边界[i+1]]
+# 为什么：一个大数组比很多小列表传输得快。
 def flatten_output_ids(rows: Iterable[Sequence[int]]) -> Tuple[array, List[int]]:
     """The (output_ids_flat, output_ids_offsets) columns of rows of output ids."""
+    # 64 位整数数组。
     flat = array("q")
+    # 边界从 0 开始。
     offsets = [0]
+    # 逐条处理。
     for ids in rows:
+        # 接到末尾。
         flat.extend(ids)
+        # 现在的长度，就是下一条的起点。
         offsets.append(len(flat))
+    # 返回。
     return flat, offsets
 
 
+# 【一句话】一批向量请求的结果，由调度器发出，经过 detokenizer 转给主进程。
 class BatchEmbeddingOutput(BaseBatchReq, kw_only=True):
+    # 每条请求的结束原因。
     # The finish reason
     finished_reasons: List[Optional[FinishReasonDict]]
+    # 每条请求的向量。也可能是一个分数（重排序），或稀疏向量（字典）。
     # The output embedding
     embeddings: List[Union[List[Union[float, List[float]]], Dict[int, float], float]]
+    # 用张量格式返回时放在这里。
     # Tensor-format embeddings use a separate typed field because msgspec does not
     # allow a custom type such as torch.Tensor in a union with other value types.
     tensor_embeddings: Optional[List[Optional[torch.Tensor]]] = None
+    # 每条请求的统计数据。
     # Each request is output once, so every row carries its stats.
     request_stats: List[RequestOutputStats]
+    # [略过] 占位 token 的位置。
     # Placeholder token info
     placeholder_tokens_idx: Optional[List[Optional[List[int]]]]
+    # [略过] 占位 token 的值。
     placeholder_tokens_val: Optional[List[Optional[List[int]]]]
 
+    # [略过] 池化后的隐藏状态。形状都相同时叠成一个张量，传输更快。
     # Optional pooled hidden states (pre-head transformer output).
     # Two IPC formats, disambiguated by len vs len(rids):
     #   Stacked:     [stacked_tensor(N, ...)] — len 1, reduces pickle overhead
@@ -2856,56 +3124,89 @@ class BatchEmbeddingOutput(BaseBatchReq, kw_only=True):
     pooled_hidden_states: Optional[List[Optional[torch.Tensor]]] = None
 
 
+# [略过] 清空 HiCache（多级缓存，阶段 13）。
+# 从这里往下都是控制命令，基本成对出现：XxxReqInput 是命令，XxxReqOutput 是回复。
+# 第一遍不用逐个看，用到时再查。
 class ClearHiCacheReqInput(BaseReq, kw_only=True):
+    # 没有额外的字段。
     pass
 
 
+# [略过] 上面命令的回复。
 class ClearHiCacheReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
 
 
+# 清空前缀缓存（radix tree）。
 class FlushCacheReqInput(BaseReq, kw_only=True):
+    # 最多等多少秒。有请求在运行时不能清空，可以等一会儿。
     timeout_s: Optional[float] = None
 
 
+# 清空前缀缓存的回复。
 class FlushCacheReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str = ""
 
 
+# [略过] 给投机解码添加外部语料，用来猜后面的 token。
 class AddExternalCorpusReqInput(BaseReq, kw_only=True):
+    # 语料的编号。
     corpus_id: Optional[str] = None
+    # 从哪个文件读取。
     file_path: Optional[str] = None
+    # 或者直接给文本。
     documents: Optional[List[str]] = None
+    # 或者直接给 token id。
     token_chunks: Optional[List[List[int]]] = None
 
 
+# [略过] 添加语料的回复。
 class AddExternalCorpusReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 语料的编号。
     corpus_id: str = ""
+    # 说明文字，失败时写原因。
     message: str = ""
+    # 加载了多少个 token。
     loaded_token_count: int = 0
 
 
+# [略过] 删除外部语料。
 class RemoveExternalCorpusReqInput(BaseReq, kw_only=True):
+    # 语料的编号。
     corpus_id: str
 
 
+# [略过] 删除语料的回复。
 class RemoveExternalCorpusReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str = ""
 
 
+# [略过] 列出所有外部语料。
 class ListExternalCorporaReqInput(BaseReq, kw_only=True):
+    # 没有额外的字段。
     pass
 
 
+# [略过] 列出语料的回复。
 class ListExternalCorporaReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 每份语料有多少个 token。
     corpus_token_counts: Dict[str, int] = msgspec.field(default_factory=dict)
+    # 说明文字，失败时写原因。
     message: str = ""
 
 
+# [略过] 运行中接上 HiCache 的外部存储。
 class AttachHiCacheStorageReqInput(BaseReq, kw_only=True):
     """Dynamically attach (enable) HiCache storage backend at runtime.
 
@@ -2914,28 +3215,45 @@ class AttachHiCacheStorageReqInput(BaseReq, kw_only=True):
     - prefetch-related knobs (prefetch_threshold, prefetch_timeout_*, hicache_storage_pass_prefix_keys)
     """
 
+    # 用哪种存储。
     hicache_storage_backend: str
+    # 存储的额外配置，JSON 格式。
     hicache_storage_backend_extra_config_json: Optional[str] = None
+    # 什么时候提前把缓存读进来。
     hicache_storage_prefetch_policy: Optional[str] = None
+    # 什么时候把缓存写出去。
     hicache_write_policy: Optional[str] = None
 
 
+# [略过] 接上外部存储的回复。
 class AttachHiCacheStorageReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str = ""
 
 
+# [略过] 运行中断开 HiCache 的外部存储。
 class DetachHiCacheStorageReqInput(BaseReq, kw_only=True):
     """Dynamically detach (disable) HiCache storage backend at runtime."""
 
+    # 没有额外的字段。
     pass
 
 
+# [略过] 断开外部存储的回复。
 class DetachHiCacheStorageReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str = ""
 
 
+# 暂停生成。三种方式的区别：
+# [图]            请求怎么办        KV 缓存怎么办
+#     abort      全部取消          释放
+#     in_place   停在原地          保留，继续时接着用
+#     retract    退回等待队列      释放，继续时重新计算
 class PauseGenerationReqInput(BaseReq, kw_only=True):
     """
     Note that the PauseGenerationRequests is only supported in SGLang Server.
@@ -2955,10 +3273,13 @@ class PauseGenerationReqInput(BaseReq, kw_only=True):
             recomputed after continue_generation.
     """
 
+    # 暂停方式，默认取消所有请求。
     mode: Literal["abort", "retract", "in_place"] = "abort"
 
 
+# 恢复生成。
 class ContinueGenerationReqInput(BaseReq, kw_only=True):
+    # 是否把 PyTorch 暂存的空闲显存还给系统。
     # Call torch.cuda.empty_cache() before un-pausing. Returns blocks
     # cached by the PyTorch allocator (left over from transient allocs
     # during post-weight-update processing) back to the driver before
@@ -2967,300 +3288,441 @@ class ContinueGenerationReqInput(BaseReq, kw_only=True):
     torch_empty_cache: bool = True
 
 
+# [略过] 多个 tokenizer 进程时，每个进程启动后向转发器报到。
 class TokenizerWorkerRegistrationReq(BaseReq, kw_only=True):
     """Sent by each tokenizer worker on startup to register its IPC name with the router."""
 
+    # 本进程的接收地址。
     worker_ipc_name: str
 
 
+# [略过] 转发器通知所有 tokenizer 进程：现在暂停，或现在继续。
 class PauseContinueBroadcastReq(BaseReq, kw_only=True):
     """Broadcast from router to all workers to set is_pause state."""
 
+    # True 是暂停，False 是继续。
     is_pause: bool
 
 
+# 从磁盘加载新权重。
+# 下面几组命令都是更新权重，区别只在权重从哪里来：
+#   FromDisk 磁盘；FromDistributed 训练进程的显卡；FromTensor 直接给张量
 class UpdateWeightFromDiskReqInput(BaseReq, kw_only=True):
+    # 新权重所在的目录。
     # The model path with the new weights
     model_path: str
+    # 权重的格式。
     # The format to load the weights
     load_format: Optional[str] = None
+    # 更新前是否先取消所有请求。
     # Whether to abort all requests before updating weights
     abort_all_requests: bool = False
+    # 新权重的版本号，之后的结果里会带上它。
     # Optional: Update weight version along with weights
     weight_version: Optional[str] = None
+    # 是否异步更新。
     # Whether to update weights asynchronously
     is_async: bool = False
+    # 是否把 PyTorch 暂存的空闲显存还给系统。
     # Whether to call torch.cuda.empty_cache() during flush
     torch_empty_cache: bool = False
+    # 更新后是否继续保持暂停。
     # Whether to keep the scheduler paused after weight update
     keep_pause: bool = False
+    # 更新后是否重新录制 CUDA graph。
     # Whether to recapture cuda graph after weight update
     recapture_cuda_graph: bool = False
+    # 训练到第几步，用来记录结果是用哪一步的权重生成的。
     # The trainer step id. Used to know which step's weights are used for sampling.
     token_step: int = 0
+    # 更新后是否清空前缀缓存。旧缓存是用旧权重算的。
     # Whether to flush the cache after updating weights
     flush_cache: bool = True
+    # [略过] 权重的说明信息。
     # Tensor metadata from the JSON request body, so it is already msgpack-native.
     manifest: Optional[Dict[str, Any]] = None
 
 
+# 从磁盘加载权重的回复。
 class UpdateWeightFromDiskReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str
+    # 更新期间有多少条请求处于暂停状态。
     # Number of paused requests during weight sync.
     num_paused_requests: int = 0
 
 
+# 通过通信组，从训练进程的显卡接收权重。
+# 消息里只有名字、类型和形状；真正的数据在显卡之间直接传。
 class UpdateWeightsFromDistributedReqInput(BaseReq, kw_only=True):
+    # 要更新的参数名。
     names: List[str]
+    # 每个参数的数据类型。
     dtypes: List[str]
+    # 每个参数的形状。
     shapes: List[List[int]]
+    # 通信组的名字。
     # The group name
     group_name: str = "weight_update_group"
+    # 更新后是否清空前缀缓存。旧缓存是用旧权重算的。
     # Whether to flush the cache after updating weights
     flush_cache: bool = True
+    # 更新前是否先取消所有请求。
     # Whether to abort all requests before updating weights
     abort_all_requests: bool = False
+    # 新权重的版本号，之后的结果里会带上它。
     # Optional: Update weight version along with weights
     weight_version: Optional[str] = None
+    # 权重的格式。
     # Optional format specification for loading
     load_format: Optional[str] = None
+    # 更新主模型、投机解码的草稿模型，还是都更新。
     # which runners the op applies to
     selector: Literal["target", "draft", "all"] = "all"
+    # 是否把 PyTorch 暂存的空闲显存还给系统。
     # Whether to call torch.cuda.empty_cache() during flush
     torch_empty_cache: bool = False
 
 
+# 上面命令的回复。
 class UpdateWeightsFromDistributedReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str
 
 
+# 直接给出张量来更新权重。
 class UpdateWeightsFromTensorReqInput(BaseReq, kw_only=True):
     """Internal IPC request for updating model weights from serialized tensors."""
 
+    # 转成字节的权重，每张卡一份。HTTP 传来的是 base64 文本，会自动解码。
     # Serialized named tensors, normalized to raw MultiprocessingSerializer
     # bytes before scheduler IPC. Python Engine callers construct this field
     # with bytes directly. FastAPI HTTP callers send base64 strings because JSON
     # has no bytes type; the Annotated Base64Bytes marker is used only by the
     # msgspec-to-Pydantic schema for the HTTP protocol to decode those strings.
     serialized_named_tensors: Annotated[List[bytes], Base64Bytes()]
+    # 权重的格式。
     # Optional format specification for loading
     load_format: Optional[str] = None
+    # 更新后是否清空前缀缓存。旧缓存是用旧权重算的。
     # Whether to flush the cache after updating weights
     flush_cache: bool = True
+    # 更新前是否先取消所有请求。
     # Whether to abort all requests before updating weights
     abort_all_requests: bool = False
+    # 新权重的版本号，之后的结果里会带上它。
     # Optional: Update weight version along with weights
     weight_version: Optional[str] = None
+    # 更新主模型、投机解码的草稿模型，还是都更新。
     # which runners the op applies to
     selector: Literal["target", "draft", "all"] = "all"
+    # 是否把 PyTorch 暂存的空闲显存还给系统。
     # Whether to call torch.cuda.empty_cache() during flush
     torch_empty_cache: bool = False
 
 
+# 上面命令的回复。
 class UpdateWeightsFromTensorReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str
 
 
+# [略过] 建立通信组，把权重发给另一个引擎实例。
 class InitWeightsSendGroupForRemoteInstanceReqInput(BaseReq, kw_only=True):
+    # 主节点的地址。
     # The master address
     master_address: str
+    # 每张卡用的端口。
     # The ports for each rank's communication group
     ports: str
+    # 自己在通信组里的编号。
     # The rank in the communication group
     group_rank: int
+    # 通信组里一共多少张卡。
     # The world size
     world_size: int
+    # 通信组的名字。
     # The group name
     group_name: str = "weight_send_group"
+    # 通信方式，NVIDIA 显卡用 nccl。
     # The backend
     backend: str = "nccl"
 
 
+# [略过] 从 checkpoint-engine 接收权重。
 # Now UpdateWeightsFromIPCReqInput and UpdateWeightsFromIPCReqOutput
 # are only used by Checkpoint Engine (https://github.com/MoonshotAI/checkpoint-engine)
 class UpdateWeightsFromIPCReqInput(BaseReq, kw_only=True):
+    # 每张卡（用 UUID 区分）对应的连接地址。
     # ZMQ socket paths for each device UUID
     zmq_handles: Dict[str, str]
+    # 更新后是否清空前缀缓存。旧缓存是用旧权重算的。
     # Whether to flush cache after weight update
     flush_cache: bool = True
+    # 新权重的版本号，之后的结果里会带上它。
     # Optional: Update weight version along with weights
     weight_version: Optional[str] = None
+    # 是否把 PyTorch 暂存的空闲显存还给系统。
     # Whether to call torch.cuda.empty_cache() during flush
     torch_empty_cache: bool = False
 
 
+# [略过] 上面命令的回复。
 class UpdateWeightsFromIPCReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str
 
 
+# [略过] 建立"发送权重"通信组的回复。
 class InitWeightsSendGroupForRemoteInstanceReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str
 
 
+# [略过] 把权重发给另一个引擎实例。
 class SendWeightsToRemoteInstanceReqInput(BaseReq, kw_only=True):
+    # 主节点的地址。
     # The master address
     master_address: str
+    # 每张卡用的端口。
     # The ports for each rank's communication group
     ports: str
+    # 通信组的名字。
     # The group name
     group_name: str = "weight_send_group"
 
 
+# [略过] 发送权重的回复。
 class SendWeightsToRemoteInstanceReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str
 
 
+# [略过] 更新 MoE 专家权重的备份。
 class UpdateExpertBackupReq(BaseReq, kw_only=True):
+    # 没有额外的字段。
     pass
 
 
+# [略过] 一份专家权重在内存备份里的位置。
 class ExpertWeightPointer(msgspec.Struct, kw_only=True, array_like=True):
+    # 内存地址。
     # One expert weight's pointer + byte length in the DRAM backup buffer.
     # array_like: the map has tens of thousands of entries, so positional
     # encoding drops the repeated field names from the wire.
     weight_ptr: int
+    # 多少字节。
     byte_size: int
 
 
+# [略过] 告诉对方专家权重备份在内存的什么位置。
 class BackupDramReq(BaseReq, kw_only=True):
+    # 第几张卡。
     rank: int
+    # 权重名 → 内存位置。
     weight_pointer_map: Dict[str, ExpertWeightPointer]
+    # 传输会话的编号。
     session_id: str
+    # 缓冲区一共多大。
     buffer_size: int
 
 
+# 建立"接收新权重"的通信组。更新权重之前先做这一步。
 class InitWeightsUpdateGroupReqInput(BaseReq, kw_only=True):
+    # 主节点的地址。
     # The master address
     master_address: str
+    # 主节点的端口。
     # The master port
     master_port: int
+    # 推理侧的卡从第几号开始排。
     # The rank offset
     rank_offset: int
+    # 通信组里一共多少张卡。
     # The world size
     world_size: int
+    # 通信组的名字。
     # The group name
     group_name: str = "weight_update_group"
+    # 通信方式，NVIDIA 显卡用 nccl。
     # The backend
     backend: str = "nccl"
 
 
+# 建立通信组的回复。
 class InitWeightsUpdateGroupReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str
 
 
+# 销毁通信组。
 class DestroyWeightsUpdateGroupReqInput(BaseReq, kw_only=True):
+    # 通信组的名字。
     group_name: str = "weight_update_group"
 
 
+# 销毁通信组的回复。
 class DestroyWeightsUpdateGroupReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str
 
 
+# 只修改权重的版本号，不改权重本身。
 class UpdateWeightVersionReqInput(BaseReq, kw_only=True):
+    # 新的版本号。
     # The new weight version
     new_version: str
+    # 修改前是否先取消所有请求。
     # Whether to abort all running requests before updating
     abort_all_requests: bool = True
 
 
+# 修改版本号的回复。
 class UpdateWeightVersionReqOutput(BaseReq, kw_only=True):
+    # 没有额外的字段。
     pass
 
 
+# 按名字读取一个权重，用来检查更新是否生效。
 class GetWeightsByNameReqInput(BaseReq, kw_only=True):
+    # 参数名。
     name: str
+    # 最多返回多少个数。
     truncate_size: int = 100
 
 
+# 读取权重的回复。
 class GetWeightsByNameReqOutput(BaseReq, kw_only=True):
+    # 参数的内容。
     # A flat List[float] or a per-row List[List[float]]. The union is on the
     # element: Union[List[float], List[List[float]]] is invalid msgspec.
     parameter: Optional[List[Union[float, List[float]]]]
 
 
+# 临时让出显存，例如让给训练用。
 class ReleaseMemoryOccupationReqInput(BaseReq, kw_only=True):
+    # 只处理哪些部分："weights" 或 "kv_cache"，不填就是全部。
     # Optional tags to identify the memory region, which is primarily used for RL
     # Currently we only support `weights` and `kv_cache`
     tags: Optional[List[str]] = None
 
 
+# 让出显存的回复。
 class ReleaseMemoryOccupationReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str
 
 
+# 把让出的显存要回来。
 class ResumeMemoryOccupationReqInput(BaseReq, kw_only=True):
+    # 只处理哪些部分："weights" 或 "kv_cache"，不填就是全部。
     # Optional tags to identify the memory region, which is primarily used for RL
     # Currently we only support `weights` and `kv_cache`
     tags: Optional[List[str]] = None
 
 
+# 要回显存的回复。
 class ResumeMemoryOccupationReqOutput(BaseReq, kw_only=True):
+    # 没有额外的字段。
     pass
 
 
+# 开始一次权重更新。
 class BeginWeightUpdateReqInput(BaseReq, kw_only=True):
     """Open a weight-update session: restore in-place-packed weights so new ones can load."""
 
+    # 更新主模型、投机解码的草稿模型，还是都更新。
     selector: Literal["target", "draft", "all"] = "all"
 
 
+# 开始更新的回复。
 class BeginWeightUpdateReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str
 
 
+# 结束这次权重更新。
 class EndWeightUpdateReqInput(BaseReq, kw_only=True):
     """Close the weight-update session opened by BeginWeightUpdateReqInput."""
 
 
+# 结束更新的回复。
 class EndWeightUpdateReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str
 
 
+# [略过] 用硬件平台自己的传输方式接收权重。
 class PluginWeightUpdateReqInput(BaseReq, kw_only=True):
     """Receive weights through a platform transport and load them, as
     UpdateWeightsFromDistributedReqInput does over a torch.distributed group."""
 
+    # 用哪种传输方式。
     # a key of SRTPlatform.get_weight_update_handlers()
     handler: str
+    # 传输需要的信息，例如名字、类型、形状。
     # what the transport needs to receive this bucket, e.g. names, dtypes, shapes, sources
     payload: Dict[str, Any] = {}
+    # 更新后是否清空前缀缓存。旧缓存是用旧权重算的。
     # Whether to flush the cache after updating weights
     flush_cache: bool = True
+    # 更新前是否先取消所有请求。
     # Whether to abort all requests before updating weights
     abort_all_requests: bool = False
+    # 新权重的版本号，之后的结果里会带上它。
     # Optional: Update weight version along with weights
     weight_version: Optional[str] = None
+    # 更新主模型、投机解码的草稿模型，还是都更新。
     # which runners the op applies to
     selector: Literal["target", "draft", "all"] = "all"
+    # 是否把 PyTorch 暂存的空闲显存还给系统。
     # Whether to call torch.cuda.empty_cache() during flush
     torch_empty_cache: bool = False
 
 
+# [略过] 上面命令的回复。
 class PluginWeightUpdateReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str
+    # 每张卡收到了多少个张量。
     # how many tensors each TP rank received, in rank order; load_weights skips names the
     # model does not know, so this is not a count of parameters written
     received_tensor_counts: List[int] = []
 
+    # [略过] 把多份 DP 副本的回复合成一份。
     @classmethod
     def merged(cls, replies: List[PluginWeightUpdateReqOutput]):
         """One reply per attention-DP leader; all must succeed.
 
         Every leader gathered the same TP-wide counts, so the first reply's stand.
         """
+        # 全部成功才算成功。
         success = all(reply.success for reply in replies)
+        # 创建合并后的回复。
         return cls(
             success=success,
             message=" | ".join(reply.message for reply in replies),
@@ -3268,72 +3730,111 @@ class PluginWeightUpdateReqOutput(BaseReq, kw_only=True):
         )
 
 
+# [略过] 检查权重是否正确，例如计算校验值。
 class CheckWeightsReqInput(BaseReq, kw_only=True):
+    # 做什么检查，默认计算校验值。
     action: str = "checksum"
+    # 是否允许量化带来的误差。
     allow_quant_error: bool = False
+    # 跳过哪些权重。
     # Substrings of tensor names to exclude from reset/compare/checksum.
     skip_tensor_list: Optional[List[str]] = None
+    # 更新主模型、投机解码的草稿模型，还是都更新。
     # which runners the op applies to
     selector: Literal["target", "draft", "all"] = "all"
+    # 只检查哪些权重。
     names: Optional[List[str]] = None
 
 
+# [略过] 一张卡在各个并行维度上的位置。
 # Wire versions of the pydantic ParallelismInfo/ChecksumInfo in
 # sglang.srt.model_executor.weight_checker. Not array_like: the payload is read by field
 # name and re-serialized to JSON, so it must stay a {field: value} map.
 class ParallelismInfo(msgspec.Struct, kw_only=True):
+    # 主模型还是草稿模型。
     # "target", or a draft role such as "draft" / "draft_step_0"
     role: str
+    # TP（张量并行）编号。
     tp_rank: int
+    # TP 一共几张卡。
     tp_size: int
+    # DP（数据并行）编号。
     dp_rank: int
+    # DP 一共几份。
     dp_size: int
+    # PP（流水线并行）编号。
     pp_rank: int
+    # PP 一共几段。
     pp_size: int
+    # 全局编号。
     rank: int
+    # 全局一共几张卡。
     size: int
 
 
+# [略过] 一张卡上权重的校验值。
 class ChecksumInfo(msgspec.Struct, kw_only=True):
+    # 权重名 → 校验值。
     checksums: Dict[str, str]
+    # 整张卡合起来的校验值。
     per_gpu_checksum: str
+    # 这张卡的位置，每个模型一项。
     # one entry per role (target plus each draft runner); all share the GPU rank
     parallelism_info: List[ParallelismInfo]
 
 
+# [略过] 检查权重的回复。
 class CheckWeightsReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str
+    # 每张卡的校验结果。
     # One ChecksumInfo per TP rank. The producer wraps the tp==1 result in a
     # one-element list so the shape is always a list.
     payload: Optional[List[ChecksumInfo]] = None
 
 
+# 测试用：故意让每次前向变慢。
 class SlowDownReqInput(BaseReq, kw_only=True):
+    # 每次前向前睡多少秒，None 表示恢复正常。
     forward_sleep_time: Optional[float]
 
 
+# 上面命令的回复。
 class SlowDownReqOutput(BaseReq, kw_only=True):
+    # 没有额外的字段。
     pass
 
 
+# [略过] PD 分离：运行中切换角色，prefill 变 decode 或反过来。
 class PdRoleSwitchReqInput(BaseReq, kw_only=True):
+    # 目标角色。
     # Target role; "" is an invalid sentinel rejected by the handler.
     new_role: Literal["prefill", "decode", ""] = ""
+    # 切换成 decode 后，录制哪些 batch size 的 CUDA graph。
     # Optional decode bs to capture on a flip to decode (capture-to-fit);
     # None uses the server's configured decode bs list.
     decode_cuda_graph_bs: Optional[List[int]] = None
+    # CUDA graph 大约要占多少显存。
     # Measured graph footprint from a matching decode peer.
     decode_cuda_graph_memory_gb: Optional[float] = None
+    # 只检查能不能切换，不真正切换。
     # Internal preflight across DP workers; does not change roles.
     prepare_only: bool = False
 
 
+# [略过] 切换角色的回复。
 class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool = False
+    # 说明文字，失败时写原因。
     message: str = ""
+    # 原来的角色。
     old_role: str = ""
+    # 目标角色。
     new_role: str = ""
+    # 切换失败后，能不能安全地退回原来的角色。
     safe_to_restore: bool = False
 
 
@@ -3369,249 +3870,375 @@ class AbortReq(BaseReq, kw_only=True):
         return self.abort_all or rid.startswith(self.rid)
 
 
+# [略过] 告诉调度器：编码器处理图片失败了。
 class EncoderDispatchErrorReq(BaseReq, kw_only=True):
     """Tokenizer-to-scheduler failure for one EPD encoder dispatch."""
 
+    # 错误说明。
     error_msg: str
+    # 错误码。
     error_code: int
 
 
+# [略过] 哪些 DP 副本可用。
 class ActiveRanksOutput(BaseReq, kw_only=True):
+    # 第 i 项表示第 i 份副本是否可用。
     status: List[bool]
 
 
+# [略过] 弹性扩容（运行中增加显卡）的结果通知。
 class ElasticScaleUpdateReq(BaseReq, kw_only=True):
     """Report scale completion in physical EP and logical DP-slot units."""
 
+    # 是否成功。
     success: bool
+    # 扩容后实际有多少张卡。
     # Public Elastic EP state remains physical.
     effective_ep_size: int
+    # 新增的副本从第几号开始。
     # DPC capacity and worker activation use logical DP slots.
     slot_offset: int = 0
+    # 新增了几份副本。
     slot_count: int = 0
+    # 失败原因。
     error: Optional[str] = None
 
 
+# [略过] 发起弹性扩容。
 class ScaleElasticEPReqInput(BaseReq, kw_only=True):
     """Request to scale EP by changing the effective EP size (dp_attention mode)."""
 
+    # 目标是多少张卡。
     new_ep_size: int
 
 
+# [略过] 发起扩容的回复。
 class ScaleElasticEPReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str
+    # 原来多少张卡。
     old_ep_size: int = 0
+    # 目标多少张卡。
     new_ep_size: int = 0
+    # 正在扩到多少张卡，没有在扩容时是 None。
     pending_ep_size: Optional[int] = None
+    # 进行到哪一步。
     scale_phase: str = "idle"
 
 
+# 查询调度器的内部状态。
 class GetInternalStateReq(BaseReq, kw_only=True):
+    # 没有额外的字段。
     pass
 
 
+# 内部状态的回复。
 class GetInternalStateReqOutput(BaseReq, kw_only=True):
+    # 内部状态，字典格式。
     # A vars() dump of ServerArgs, left untyped because a struct would drift. The
     # producer sanitizes it with msgspec_to_builtins so every value is
     # msgpack-native.
     internal_state: Dict[str, Any]
 
 
+# 运行中修改调度器的部分参数。
 class SetInternalStateReq(BaseReq, kw_only=True):
+    # 要改的参数名和新值，只支持数字。
     # Only numeric scheduler knobs are accepted (see Scheduler.set_internal_state).
     server_args: Dict[str, Union[int, float]]
 
 
+# 修改参数的回复。
 class SetInternalStateReqOutput(BaseReq, kw_only=True):
+    # 是否改成功。
     updated: bool
 
 
+# [略过] 查询 HiCache 第三级缓存的布局。
 class GetHiCacheL3LayoutReq(BaseReq, kw_only=True):
+    # 没有额外的字段。
     pass
 
 
+# [略过] 缓存布局的回复。
 class GetHiCacheL3LayoutReqOutput(BaseReq, kw_only=True):
     """Carry the L3 availability envelope, including explicit disabled replies."""
 
+    # 布局信息，字典格式。
     # Untyped on purpose, like GetInternalStateReqOutput: the layout dict is
     # sanitized with msgspec_to_builtins and can evolve without a migration.
     layout: Dict[str, Any]
 
 
+# 性能分析的两种动作。
 class ProfileReqType(Enum):
+    # 开始。
     START_PROFILE = 1
+    # 停止。
     STOP_PROFILE = 2
 
 
+# 开始或停止性能分析（记录每个算子花了多少时间）。
 class ProfileReq(BaseReq, kw_only=True):
+    # 开始还是停止。
     req_type: ProfileReqType = ProfileReqType.START_PROFILE
+    # 结果写到哪个目录。
     # The output directory
     output_dir: Optional[str] = None
+    # 从第几步开始记录。
     # Specify the steps to start the profiling
     start_step: Optional[int] = None
+    # 记录多少步，到了就自动停止。
     # If set, it profile as many as this number of steps.
     # If it is set, profiling is automatically stopped after this step, and
     # the caller doesn't need to run stop_profile.
     num_steps: Optional[int] = None
+    # 记录哪些内容，例如 CPU、GPU。
     # The activities to record. The choices are ["CPU", "GPU", "MEM", "RPD"]
     activities: Optional[List[str]] = None
+    # 是否把 prefill 和 decode 分开记录。
     # Whether profile by stages (e.g., prefill and decode) separately
     profile_by_stage: bool = False
+    # 是否记录算子来自哪一行代码。
     # Whether to record source information (file and line number) for the ops.
     with_stack: Optional[bool] = None
+    # 是否记录算子输入的形状。
     # Whether to save information about operator’s input shapes.
     record_shapes: Optional[bool] = None
+    # 这次分析的编号。
     profile_id: Optional[str] = None
+    # 是否把所有卡的结果合成一个文件。
     # Merge profiles from all ranks into a single trace
     merge_profiles: bool = False
+    # 文件名的前缀。
     # The prefix of the profile filenames
     profile_prefix: Optional[str] = None
+    # 只记录哪些阶段。
     # Only profile these stages and ignore others
     profile_stages: Optional[List[str]] = None
+    # 是否给每一步加上更详细的说明。
     # Add iteration-level annotations (KV / request aggregates) for roofline-style analysis
     detailed_annotations: bool = False
 
 
+# 性能分析的回复。
 class ProfileReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str
 
 
+# 让垃圾回收不再检查现有对象，减少停顿。
 class FreezeGCReq(BaseReq, kw_only=True):
+    # 垃圾回收的触发频率。
     gc_threshold: Optional[List[int]] = None
 
 
+# [略过] Rust 服务模式用的"收到了"回复。
 class ControlAckOutput(BaseReq, kw_only=True):
     """The reply for a control request whose handler returns nothing
     (pause/continue generation, freeze_gc, configure_logging, close_session).
     Sent only to the Rust frontend, which waits for one reply per control
     request; the Python TokenizerManager fire-and-forgets these."""
 
+    # 是否成功。
     success: bool = True
 
 
+# 通知调度器退出。
+# [坑] 和普通请求一样要广播给所有卡，这样大家在同一步退出。
+#      如果一张卡先走，其他卡做通信时会永远等下去。
 class ShutdownReq(BaseReq, kw_only=True):
+    # 没有额外的字段。
     # Broadcast across TP ranks via the normal recv path, so all ranks break
     # the scheduler loop on the same iteration.
     pass
 
 
+# 运行中修改日志设置。不想改的字段留 None。
 class ConfigureLoggingReq(BaseReq, kw_only=True):
+    # 是否记录请求。
     log_requests: Optional[bool] = None
+    # 记录得多详细。
     log_requests_level: Optional[int] = None
+    # 日志格式。
     log_requests_format: Optional[str] = None
+    # 日志级别。
     log_level: Optional[str] = None
+    # 保存请求的目录。
     dump_requests_folder: Optional[str] = None
+    # 攒多少条写一次文件。
     dump_requests_threshold: Optional[int] = None
+    # 崩溃时保存现场的目录。
     crash_dump_folder: Optional[str] = None
+    # 不保存哪些字段。
     dump_requests_exclude_meta_keys: Optional[List[str]] = None
 
 
+# 打开一个多轮对话的会话。
 class OpenSessionReqInput(BaseReq, kw_only=True):
+    # 会话最多存多长的文本。
     capacity_of_str_len: int
+    # 会话编号。
     session_id: Optional[str] = None
+    # 是否只允许在末尾追加。
     streaming: Optional[bool] = None
+    # 多少秒没有新请求就自动关闭。
     timeout: Optional[float] = None
 
 
+# 关闭会话。
 class CloseSessionReqInput(BaseReq, kw_only=True):
+    # 会话编号。
     session_id: str
 
 
+# [略过] 释放长文档 OCR 保留的 KV 缓存。
 class ReleaseUocrDocReqInput(BaseReq, kw_only=True):
     """Free the KV a split document retained for its next window."""
 
+    # 文档编号。
     doc_id: str
 
 
+# 打开会话的回复。
 class OpenSessionReqOutput(BaseReq, kw_only=True):
+    # 会话编号。
     session_id: Optional[str]
+    # 是否成功。
     success: bool
 
 
+# 健康检查的回复。没有内容，收到它就说明调度器还活着。
 class HealthCheckOutput(BaseReq, kw_only=True):
+    # 没有额外的字段。
     pass
 
 
+# [略过] 记录 MoE 专家使用情况的三种动作。
 class ExpertDistributionReqType(Enum):
+    # 开始记录。
     START_RECORD = 1
+    # 停止记录。
     STOP_RECORD = 2
+    # 写到文件。
     DUMP_RECORD = 3
 
 
+# [略过] 开始、停止或保存专家使用记录。
 class ExpertDistributionReq(BaseReq, kw_only=True):
+    # 做哪个动作。
     action: ExpertDistributionReqType
 
 
+# [略过] 上面命令的回复。
 class ExpertDistributionReqOutput(BaseReq, kw_only=True):
+    # 没有额外的字段。
     pass
 
 
+# 一个可以被模型调用的函数，格式和 OpenAI 的一样。
 class Function(msgspec.Struct, kw_only=True, array_like=True):
+    # 函数的用途，模型靠它判断该不该调用。
     description: Optional[str] = None
+    # 函数名。
     name: Optional[str] = None
+    # 参数的格式说明（JSON Schema）。
     parameters: Optional[Dict[str, Any]] = None
 
+    # [略过] 让 FastAPI 能识别这个类型，并生成接口文档。
     @classmethod
     def __get_pydantic_core_schema__(cls, source, handler):
+        # 交给公共函数处理。
         return msgspec_struct_pydantic_core_schema(cls, handler)
 
 
+# 一个工具，目前就是在函数外面包一层。
 class Tool(msgspec.Struct, kw_only=True, array_like=True):
+    # 函数的内容。
     function: Function
+    # 类型，目前只有函数。
     type: str = "function"
 
+    # [略过] 同上。
     @classmethod
     def __get_pydantic_core_schema__(cls, source, handler):
+        # 交给公共函数处理。
         return msgspec_struct_pydantic_core_schema(cls, handler)
 
 
+# 从一段文本里提取函数调用。
 class ParseFunctionCallReq(BaseReq, kw_only=True):
+    # 要分析的文本。
     text: str  # The text to parse.
+    # 有哪些可用的工具。
     tools: List[Tool] = msgspec.field(
         default_factory=list
     )  # A list of available function tools (name, parameters, etc.).
+    # 用哪种解析器。不同模型输出的格式不同。
     tool_call_parser: Optional[str] = (
         None  # Specify the parser type, e.g. 'llama3', 'qwen', or 'mistral'. If not specified, tries all.
     )
 
 
+# 把一段文本分成思考内容和正式回答。
 class SeparateReasoningReqInput(BaseReq, kw_only=True):
+    # 要分析的文本。
     text: str  # The text to parse.
+    # 用哪种解析器。
     reasoning_parser: str  # Specify the parser type, e.g., "deepseek-r1".
+    # 是否同时返回分段的思考内容。
     return_blocks: bool = False  # If True, also return segmented reasoning blocks.
 
 
+# [略过] Google Vertex AI 平台的请求格式。
 class VertexGenerateReqInput(BaseReq, kw_only=True):
+    # 每一项是一条请求。
     # Both fields come from the JSON request body, so they are already
     # msgpack-native.
     instances: List[Dict[str, Any]]
+    # 所有请求共用的参数。
     parameters: Optional[Dict[str, Any]] = None
 
 
+# 让调度器执行一个指定的方法，见 Engine.collective_rpc。
 class RpcReqInput(BaseReq, kw_only=True):
+    # 方法名。
     method: str
+    # 方法的参数。
     # collective_rpc kwargs are flat scalars across all in-tree callers.
     parameters: Optional[Dict[str, Union[bool, int, float, str, None]]] = None
 
 
+# 执行方法的回复。
 class RpcReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 说明文字，失败时写原因。
     message: str
 
 
+# 从磁盘加载一个 LoRA。
 class LoadLoRAAdapterReqInput(BaseReq, kw_only=True):
+    # LoRA 的名字，请求里靠它来选择。
     # The name of the lora module to newly loaded.
     lora_name: str
+    # LoRA 所在的目录。
     # The path of loading.
     lora_path: str
+    # 是否固定在显存里，不被换出。
     # Whether to pin the LoRA adapter in memory.
     pinned: bool = False
+    # 内部编号，由 TokenizerManager 生成。
     # The unique identifier for the LoRA adapter, which automatically generated in the `TokenizerManager`.
     lora_id: Optional[str] = None
 
+    # 【干什么】变成 LoRARef：只保留名字、路径等基本信息，用来登记。
     def to_ref(self) -> LoRARef:
+        # 逐个字段搬过去。
         return LoRARef(
             lora_id=self.lora_id,
             lora_name=self.lora_name,
@@ -3620,35 +4247,51 @@ class LoadLoRAAdapterReqInput(BaseReq, kw_only=True):
         )
 
 
+# 卸载一个 LoRA。
 class UnloadLoRAAdapterReqInput(BaseReq, kw_only=True):
+    # LoRA 的名字，请求里靠它来选择。
     # The name of lora module to unload.
     lora_name: str
+    # 内部编号，由 TokenizerManager 生成。
     # The unique identifier for the LoRA adapter, which automatically generated in the `TokenizerManager`.
     lora_id: Optional[str] = None
 
+    # 【干什么】变成 LoRARef，用来登记。
     def to_ref(self) -> LoRARef:
+        # 卸载不需要路径。
         return LoRARef(
             lora_id=self.lora_id,
             lora_name=self.lora_name,
         )
 
 
+# 直接用张量加载一个 LoRA。
 class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
+    # LoRA 的名字，请求里靠它来选择。
     lora_name: str
+    # LoRA 的配置。
     # The PEFT adapter_config.json, already JSON — a tighter type would only add
     # decode strictness with no benefit.
     config_dict: Dict[str, Any]
+    # 转成字节的 LoRA 权重，每张卡一份。
     # One serialized copy of the adapter tensors per TP rank; each rank
     # deserializes only its own copy. Same normalization conventions as
     # UpdateWeightsFromTensorReqInput.serialized_named_tensors.
     serialized_named_tensors: Annotated[List[bytes], Base64Bytes()]
+    # 是否固定在显存里，不被换出。
     pinned: bool = False
+    # [略过] LoRA 额外增加的 token。
     added_tokens_config: Optional[Dict[str, int]] = None
+    # 内部编号，由 TokenizerManager 生成。
     lora_id: Optional[str] = None
+    # 权重的格式。
     load_format: Optional[str] = None
+    # [略过] 用来检查传输是否出错。
     expected_checksums: Optional[Dict[str, str]] = None
 
+    # 【干什么】变成 LoRARef，用来登记。
     def to_ref(self) -> LoRARef:
+        # 没有真正的路径，写一个特殊标记。
         return LoRARef(
             lora_id=self.lora_id,
             lora_name=self.lora_name,
@@ -3657,9 +4300,13 @@ class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
         )
 
 
+# 加载或卸载 LoRA 的回复，三种命令共用。
 class LoRAUpdateOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 失败原因。
     error_message: Optional[str] = None
+    # 现在已经加载的所有 LoRA。
     loaded_adapters: Optional[Dict[str, Union[str, LoRARef]]] = None
 
 
@@ -3668,25 +4315,37 @@ LoadLoRAAdapterReqOutput = UnloadLoRAAdapterReqOutput = (
 ) = LoRAUpdateOutput
 
 
+# [略过] 暂时不处理新请求，或恢复处理。
 class BlockReqType(Enum):
+    # 暂停处理。
     BLOCK = 1
+    # 恢复处理。
     UNBLOCK = 2
 
 
+# [略过] 训练和推理共用显卡时用：等一批请求到齐再开始。
 class BlockReqInput(BaseReq, kw_only=True):
+    # 暂停还是恢复。
     req_type: BlockReqType
 
 
+# [略过] 控制张量导出工具（调试用）。
 class DumperControlReqInput(BaseReq, kw_only=True):
+    # 做什么操作。
     method: str
+    # 操作的参数。
     # JSON request body (guarded to be a dict at the /dumper endpoint).
     body: Dict[str, Any]
 
 
+# [略过] 上面命令的回复。
 class DumperControlReqOutput(BaseReq, kw_only=True):
+    # 是否成功。
     success: bool
+    # 每个进程的回复。
     # JSON-native per-worker response dicts.
     response: List[Dict[str, Any]]
+    # 错误说明。
     error: str = ""
 
 
@@ -3698,28 +4357,44 @@ _IGNORE_REQ_TYPES_CHECK = (
 )
 
 
+# 【干什么】检查本文件里的类有没有按规矩命名：名字以 Req/Input/Output 结尾的，
+# 必须继承 BaseReq 或 BaseBatchReq，反过来也一样。
+# 【何时被调用】本文件被导入时。写错了，程序一启动就会报错。
 def _check_all_req_types():
     """A helper function to check all request types are defined in this file."""
     import inspect
     import sys
 
+    # 找出本文件里的所有类。
     all_classes = inspect.getmembers(sys.modules[__name__], inspect.isclass)
+    # 逐个检查。
     for class_type in all_classes:
+        # 类名。
         # check its name
         name = class_type[0]
+        # 是从别的文件导入的。
         if class_type[1].__module__ != __name__:
+            # 跳过。
             continue
+        # 在例外名单里。
         if name in _IGNORE_REQ_TYPES_CHECK:
+            # 跳过。
             continue
+        # 名字看起来是消息。
         is_io_struct = (
             name.endswith("Req") or name.endswith("Input") or name.endswith("Output")
         )
+        # 确实继承了基类。
         is_base_req = issubclass(class_type[1], BaseReq) or issubclass(
             class_type[1], BaseBatchReq
         )
+        # 名字像，却没有继承。
         if is_io_struct and not is_base_req:
+            # 报错。
             raise ValueError(f"{name} is not a subclass of BaseReq or BaseBatchReq.")
+        # 继承了，名字却不像。
         if is_base_req and not is_io_struct:
+            # 报错。
             raise ValueError(
                 f"{name} is a subclass of BaseReq but not follow the naming convention."
             )
@@ -3728,41 +4403,65 @@ def _check_all_req_types():
 _check_all_req_types()
 
 
+# 【干什么】把一个对象转成 PickleWrapper。默认用 pickle 传输，直接返回原对象。
 def wrap_as_pickle(obj: object) -> object:
+    # 没有内容。
     if obj is None:
+        # 返回 None。
         return None
+    # 默认走这里：整条消息会一起用 pickle 转换。
     if _USE_PICKLE_IPC:
+        # 原样返回。
         return obj
+    # 用 msgpack 传输时，先转成字节再包起来。
     return PickleWrapper(pickle.dumps(obj))
 
 
+# 【干什么】还原，和上一个函数相反。
 def unwrap_from_pickle(obj: Optional[object]) -> Optional[object]:
+    # 没有内容。
     if obj is None:
+        # 返回 None。
         return None
+    # 默认走这里：已经是原对象。
     if _USE_PICKLE_IPC:
+        # 原样返回。
         return obj
+    # 没有包装过。
     if not isinstance(obj, PickleWrapper):
+        # 原样返回。
         # Already materialized: the embedded Rust server attaches in-process
         # objects (native-MM `mm_inputs`) without a pickle hop.
         return obj
+    # 从字节还原成对象。
     return pickle.loads(obj.data)
 
 
+# [略过] 【干什么】只转换对象里 msgpack 传不了的那些字段。
 def wrap_object_fields_as_pickle(
+    # 图片等输入，或者替换用的向量。
     obj: Optional[Union[MultimodalProcessorOutput, PositionalEmbeds]],
 ):
     """Pickle the object-typed values in obj that msgpack would not round-trip."""
+    # 没有内容，或者用 pickle 传输。
     if obj is None or _USE_PICKLE_IPC:
+        # 原样返回。
         return obj
+    # 逐个字段检查并转换。
     return obj.map_object_fields(pickle_unfaithful_values)
 
 
+# [略过] 【干什么】还原，和上一个函数相反。
 def unwrap_object_fields_from_pickle(
+    # 图片等输入，或者替换用的向量。
     obj: Optional[Union[MultimodalProcessorOutput, PositionalEmbeds]],
 ):
     """Inverse of wrap_object_fields_as_pickle."""
+    # 没有内容，或者用 pickle 传输。
     if obj is None or _USE_PICKLE_IPC:
+        # 原样返回。
         return obj
+    # 逐个字段还原。
     return obj.map_object_fields(unpickle_values)
 
 
@@ -3786,18 +4485,26 @@ _msgpack_decoder = msgspec.msgpack.Decoder(
 _USE_PICKLE_IPC = envs.SGLANG_USE_PICKLE_IPC.get()
 
 
+# [略过] 【干什么】插件可以用它登记新的消息类型。
 def hook_custom_types(*new_types: Type):
+    # 要修改模块级的变量。
     global _msgpack_decoder, _all_types
+    # 加到类型列表里。dict.fromkeys 可以去重，同时保持顺序。
     _all_types = tuple(dict.fromkeys(_all_types + new_types))
+    # 用新的类型列表重新创建解码器。
     _msgpack_decoder = msgspec.msgpack.Decoder(
         Union[_all_types], dec_hook=dec_hook, ext_hook=ext_hook
     )
 
 
+# 【干什么】msgpack 发送前检查类型。名字里有 wrap，但现在只检查，不会自动包装。
 def _maybe_wrap_pickle(obj: Any) -> Any:
+    # 是消息类或基本类型。
     if isinstance(obj, (msgspec.Struct, *_primitive_types)):
+        # 可以直接传。
         return obj
 
+    # 其他类型报错，提醒开发者写清楚类型。
     raise TypeError(
         f"Cannot serialize object of type {type(obj)} over msgpack IPC. "
         "Add a precise msgspec-compatible type, or use an explicit PickleWrapper "
@@ -3805,21 +4512,31 @@ def _maybe_wrap_pickle(obj: Any) -> Any:
     )
 
 
+# 【干什么】收到后，如果是包装过的就还原。
 def _maybe_unwrap_pickle(obj: Any) -> Any:
+    # 包装过。
     if isinstance(obj, PickleWrapper):
+        # 从字节还原。
         obj = pickle.loads(obj.data)
+        # 开了调试日志。
         if envs.SGLANG_LOG_PICKLE_IPC_OBJECTS.get():
             logger.info(f"Object of type {type(obj)} is unwrapped from PickleWrapper.")
+        # 返回还原后的对象。
         return obj
 
+    # 没包装过，原样返回。
     return obj
 
 
+# 【干什么】对象 → msgpack 字节。
 def msgpack_encode(obj: Any) -> bytes:
+    # 先检查类型，再编码。
     return _msgpack_encoder.encode(_maybe_wrap_pickle(obj))
 
 
+# 【干什么】msgpack 字节 → 对象。
 def msgpack_decode(data: bytes) -> Any:
+    # 先解码，再还原。
     return _maybe_unwrap_pickle(_msgpack_decoder.decode(data))
 
 
@@ -3850,11 +4567,16 @@ def sock_recv(socket: zmq.Socket, flags: int = 0) -> Any:
     return msgpack_decode(data)
 
 
+# 【干什么】sock_send 的异步版本，TokenizerManager 用它。发不出去时会让出执行权。
 async def async_sock_send(socket: zmq.asyncio.Socket, obj: Any, flags: int = 0) -> None:
+    # 默认为 True，走这里。
     if _USE_PICKLE_IPC:
+        # 用 pickle 转换后发送。
         await socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)
+        # 发完就返回。
         return
 
+    # 关闭 pickle 时，用 msgpack 转换后发送。
     await socket.send(msgpack_encode(obj), flags=flags)
 
 
