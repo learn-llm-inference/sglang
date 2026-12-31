@@ -907,38 +907,62 @@ class Scheduler(
         )
         self.metrics_collector = self.metrics_collector_context.collector
 
+    # 【干什么】建立本调度器和其他进程之间的 ZMQ 连接。
+    # 【何时被调用】Scheduler.__init__ 里。
     def init_ipc_channels(self, port_args: PortArgs):
+        # 判断自己是不是"带头"的 rank，只有它负责收发消息。不开 DP 时就是 rank 0。
         is_rank_zero = is_scheduler_io_rank()
+        # 创建所有通道。具体连线见 ipc_channels.py。
         self.ipc_channels = SchedulerIpcChannels.create(
+            # 各条链路的地址。
             port_args=port_args,
+            # 不是带头的 rank，得到的大多是 None。
             is_rank_zero=is_rank_zero,
+            # 跳过分词时，输出直接送回主进程，不经过反分词进程。
             # The snapshot taken at construction, not a second bag read: this
             # scheduler gates its tokenizer init on the same value, and the two
             # must not be able to disagree.
             skip_tokenizer_init=self.skip_tokenizer_init,
+            # 是否要发送指标：首先总开关要打开，
             metrics_enabled=get_observability().enable_metrics
+            # 并且满足下面两条之一：
             and (
+                # 自己是组里的第一张卡，
                 get_parallel().attn_tp_rank == 0
+                # 或者用户要求所有卡都上报。
                 or get_observability().enable_metrics_for_all_schedulers
             ),
+            # [略过] 测试用的脚本化运行时，默认关闭。
             enable_scripted_runtime=envs.SGLANG_TEST_SCRIPTED_RUNTIME.get(),
         )
 
+        # 负载快照的写入器，先设为空。
         self.load_snapshot_writer = None
+        # 先设为空，不带头的 rank 会一直保持 None。
         self.recv_from_tokenizer = None
 
+        # 不带头的 rank 到此为止。
         if not is_rank_zero:
+            # 它们的请求靠广播得到，不需要连接。
             return
 
+        # 取出接收请求用的 socket，方便后面直接使用。
         self.recv_from_tokenizer = self.ipc_channels.recv_from_tokenizer
+        # 自己是第几份 DP 副本；没有 DP 时当作 0。
         dp_rank = get_parallel().dp_rank if get_parallel().dp_rank is not None else 0
         try:
+            # 定期公布自己有多忙（正在跑几个请求、排队几个），供外部查询和负载均衡。
             self.load_snapshot_writer = create_load_snapshot_writer(
+                # 通信地址。
                 port_args,
+                # 总共有几份副本。
                 get_parallel().num_dp_ranks,
+                # 自己是第几份。
                 dp_rank,
+                # 每隔多少次更新一次。
                 publish_interval=get_observability().load_snapshot_publish_interval,
             )
+        # 失败也不影响推理，只打一条警告。
         except Exception as e:
             logger.warning("load snapshot writer init failed: %s", e)
 
@@ -2147,43 +2171,66 @@ class Scheduler(
 
         rank_consensus_checker.shutdown()
 
+    # 【干什么】做最后的准备，然后进入调度循环，不再返回。
+    # 【何时被调用】run_scheduler_process 里，向父进程汇报"就绪"之后。
     def run_event_loop(self) -> None:
         """Run the scheduler's event loop.
 
         The event loop blocks until shutdown.
         """
+        # [略过] 监视 Triton 编译的内核：之后若有内核在服务期间才加载，会打出日志。
         # Engine init (graph capture, warmups) is done; from here on any
         # Triton kernel device-load is a lazy first-use at serving time.
         triton_load_watch.install()
+        # 标记"从现在起正式服务"，之前的加载属于正常启动。
         triton_load_watch.mark_serving_started()
 
+        # [略过] 苹果芯片的 MLX 后端走单独的路。
         if use_mlx():
+            # 开始统计调度器的时间花在哪里。
             # MLX overlap uses mx.async_eval for CPU/GPU overlap,
             # not PyTorch MPS streams.
             self.metrics_reporter.start_scheduler_time_accounting()
+            # 进入循环。
             dispatch_event_loop(self)
+            # 循环退出后直接结束。
             return
 
+        # CPU 上运行时没有"流"的概念。
         if self.device == "cpu":
+            # 把同步函数换成什么也不做的空函数。
             self.schedule_stream.synchronize = lambda: None  # No-op for CPU
+        # NVIDIA 或 AMD 显卡，并且，
         elif (is_cuda() or _is_hip) and (
+            # 开启了重叠调度，或者用了流水线并行。
+            # 这两种情况都要求"调度"和"前向"用不同的 CUDA 流，才能同时进行。
             self.enable_overlap or get_parallel().pp_size > 1
         ):
+            # [略过] 个别 AMD 模型要求两者用同一条流。
             # CUDA/HIP streams come from a fixed round-robin pool. Redraw if this
             # stream aliases forward_stream, which would eliminate scheduler
             # overlap. Only CUDA/HIP streams expose a ``cuda_stream`` handle;
             # other accelerators (e.g. NPU/XPU) skip the alias check.
             if self._gpu_work_on_forward_stream():
+                # 于是直接共用前向的流。
                 self.schedule_stream = self.forward_stream
+            # CUDA 的流来自固定的池子，新建的流可能碰巧就是前向用的那一条。
             elif self.schedule_stream.cuda_stream == self.forward_stream.cuda_stream:
+                # 碰巧相同就重新挑一条，否则两边会互相排队，重叠调度就失效了。
                 self.schedule_stream = allocate_distinct_stream(
+                    # 挑一条与 forward_stream 不同的。
                     self.device_module, (self.forward_stream,)
                 )
+        # 是否启用"先读后写"保护：上一次前向还没读完共享缓冲区时，
+        # 调度器不能覆盖它。
         # The global WAR barrier fences the scheduler's next shared-buffer write
         # on the previous forward's read of the unified memory pool.
         self._war_barrier_enabled = is_war_barrier_enabled()
+        # 之后调度器自己的 GPU 操作都放在 schedule_stream 上。
         with self.device_module.StreamContext(self.schedule_stream):
+            # 开始统计调度器的时间花在哪里。
             self.metrics_reporter.start_scheduler_time_accounting()
+            # 进入调度循环，直到服务关闭才返回。
             dispatch_event_loop(self)
 
     def _apply_war_barrier(self):
@@ -7086,11 +7133,16 @@ class Scheduler(
 # [略过] enable_pd_role_switch：允许运行中切换 prefill / decode 角色，
 #        所以外面要再包一层。
 def dispatch_event_loop(scheduler: Scheduler):
+    # 默认是 False。
     if scheduler.server_args.enable_pd_role_switch:
+        # 由它在外面套一层循环：每次切换角色后，重新选一个主循环。
         return role_switch.run_event_loop_supervisor(
+            # 调度器对象。
             scheduler,
+            # 切换后要重新调用的函数。
             _dispatch_event_loop_once,
         )
+    # 普通情况，直接选循环并进入。
     return _dispatch_event_loop_once(scheduler)
 
 
@@ -7112,42 +7164,66 @@ def dispatch_event_loop(scheduler: Scheduler):
 #      在 normal 里加日志却没有输出，多半是这个原因。
 def _dispatch_event_loop_once(scheduler: Scheduler):
     # 两个开关先复位，由选中的循环按需要打开。
+    # 让循环在等待 GPU 结果期间也去收新请求。由 PD 的 prefill 循环决定是否打开。
     # A PD role switch can select a different loop on the same scheduler.
     scheduler.enable_continuous_input_polling = False
+    # 跳过"即将因长度结束"的请求，不再为它多算一步。由重叠循环打开。
     scheduler.enable_skip_finishing_decode = False
+    # 读出当前模式：普通、prefill 端或 decode 端。
     disaggregation_mode: DisaggregationMode = scheduler.disaggregation_mode
     # 普通部署。先判断 PP：流水线并行有自己的循环，同时管理多个在途的批次。
     if disaggregation_mode == DisaggregationMode.NULL:
+        # 多段流水线。
         if get_parallel().pp_size > 1:
+            # 流水线循环，阶段 11 再看。
             scheduler.event_loop_pp()
+        # [略过] 苹果芯片的重叠模式。
         elif scheduler.enable_overlap_mlx:
+            # MLX 专用循环。
             scheduler.event_loop_overlap_mlx()
+        # 默认走这里。
         elif scheduler.enable_overlap:
+            # 重叠调度：GPU 算这一步的同时，CPU 准备下一步。阶段 6 细讲。
             scheduler.event_loop_overlap()
         else:
+            # 关闭重叠时的普通循环：一步一步来，最像 nano-vllm。阶段 2 先读它。
             scheduler.event_loop_normal()
     # [略过] PD 分离，阶段 12 再看。
     elif disaggregation_mode == DisaggregationMode.PREFILL:
+        # prefill 端，流水线并行。
         if get_parallel().pp_size > 1:
+            # 对应的循环。
             scheduler.event_loop_pp_disagg_prefill()
+        # prefill 端，重叠调度。
         elif scheduler.enable_overlap:
+            # 对应的循环。
             scheduler.event_loop_overlap_disagg_prefill()
         else:
+            # prefill 端，普通循环。
             scheduler.event_loop_normal_disagg_prefill()
+    # decode 端，同样分三种。
     elif disaggregation_mode == DisaggregationMode.DECODE:
+        # 流水线并行。
         if get_parallel().pp_size > 1:
+            # 对应的循环。
             scheduler.event_loop_pp_disagg_decode()
+        # 重叠调度。
         elif scheduler.enable_overlap:
+            # 对应的循环。
             scheduler.event_loop_overlap_disagg_decode()
         else:
+            # 普通循环。
             scheduler.event_loop_normal_disagg_decode()
 
 
 # 【干什么】确定自己是第几份 DP 副本。没开 DP 时返回 None。
 def resolve_spawn_dp_rank(dp_rank: Optional[int]) -> Optional[int]:
     """Resolve the launcher DP rank, falling back to ``SGLANG_DP_RANK``."""
+    # 启动者没有指定，但环境变量里有，
     if dp_rank is None and "SGLANG_DP_RANK" in os.environ:
+        # 就用环境变量的值。
         return int(os.environ["SGLANG_DP_RANK"])
+    # 否则原样返回，没有 DP 时就是 None。
     return dp_rank
 
 
@@ -7156,7 +7232,9 @@ def resolve_spawn_dp_rank(dp_rank: Optional[int]) -> Optional[int]:
 # [坑] kill_itself_when_parent_died：父进程死了自己也退出，否则会留下占着显存的孤儿进程。
 def configure_scheduler_process(
     server_args: ServerArgs,
+    # 用哪张 GPU，绑定 CPU 时要用。
     gpu_id: int,
+    # 以下三个只影响显示的编号，不影响实际运行。
     display_tp_rank: Optional[int] = None,
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
@@ -7166,46 +7244,77 @@ def configure_scheduler_process(
     Runs after `publish`, so every rank it labels the process with comes from
     the context. display_* ranks are cosmetic; runtime ranks stay local.
     """
+    # 父进程一死，操作系统就会杀掉自己，避免变成占着显存的孤儿。
     kill_itself_when_parent_died()
+    # [略过] Rust 服务模式。
     if envs.SGLANG_RUST_SERVER.get():
+        # 抢先接管 SIGTERM，防止后面编译内核时被别的库改掉处理方式。
         claim_sigterm_before_compiles()
 
+    # 读取并行配置。
     # Generate the logger prefix
     parallel = get_parallel()
+    # 要显示的 DP 编号：调用者指定了就用指定的，否则用实际的。
     shown_dp = display_dp_rank if display_dp_rank is not None else parallel.dp_rank
+    # 要显示的 TP 编号。
     shown_tp = display_tp_rank if display_tp_rank is not None else parallel.tp_rank
+    # 要显示的专家并行编号。
     shown_moe_ep = (
+        # 规则相同。
         display_moe_ep_rank if display_moe_ep_rank is not None else parallel.moe_ep_rank
     )
 
+    # 从空字符串开始，只加上用得到的部分。
     prefix = ""
+    # 有 DP 编号，
     if shown_dp is not None:
+        # 就加上 " DP0" 这样的一段。
         prefix += f" DP{shown_dp}"
+    # 多段流水线，
     if parallel.pp_size > 1:
+        # 加上段编号。
         prefix += f" PP{parallel.pp_rank}"
+    # [略过] 上下文并行，
     if parallel.attn_cp_size > 1:
+        # 加上它的编号。
         prefix += f" ATTN_CP{parallel.attn_cp_rank}"
+    # [略过] MoE 层的数据并行，
     if parallel.moe_dp_size > 1:
+        # 加上它的编号。
         prefix += f" MOE_DP{parallel.moe_dp_rank}"
+    # 多张卡做张量并行，
     if parallel.tp_size > 1:
+        # 加上 " TP1" 这样的一段。
         prefix += f" TP{shown_tp}"
+    # [略过] 专家并行，
     if parallel.ep_size > 1:
+        # 加上它的编号。
         prefix += f" EP{shown_moe_ep}"
 
+    # 改进程名。用 ps 或 nvidia-smi 能看到 sglang::scheduler_TP0。
     # Config the process
     setproctitle.setproctitle(f"sglang::scheduler{prefix.replace(' ', '_')}")
+    # 进程因段错误等崩溃时，自动打印 Python 调用栈。
     faulthandler.enable()
 
+    # 把前缀和进程号加到每行日志前面。
     # The PID suffix is parsed by debug_utils/log_parser.py; keep them in sync.
     configure_logger(server_args, prefix=f"{prefix} PID%(process)d")
+    # 关掉其他库的零碎日志。
     suppress_other_loggers()
 
+    # 用户要求绑核时才做，默认不绑。
     # Set cpu affinity to this gpu process
     if envs.SGLANG_SET_CPU_AFFINITY.get():
+        # 让进程固定在离这张 GPU 近的 CPU 核上运行。
         set_gpu_proc_affinity(gpu_id)
+    # 默认为 True，绑定在启动子进程时已经完成；关掉它才走这里的旧办法。
     if not envs.SGLANG_NUMA_BIND_V2.get():
+        # 查出这张 GPU 离哪个内存节点最近。
         numa_node = get_numa_node_if_available(server_args, gpu_id)
+        # 查得到才绑。
         if numa_node is not None:
+            # 绑定到该节点，减少跨节点访问内存。
             numa_bind_to_node(numa_node)
 
 
@@ -7227,61 +7336,97 @@ def configure_scheduler_process(
 #   区别：nano-vllm 的子进程进入 loop() 后等 rank 0 从共享内存发指令；
 #   这里进入的是完整的调度循环。
 def run_scheduler_process(
+    # 用户的启动参数，从父进程复制过来。
     server_args: ServerArgs,
+    # 各条通信链路的地址。
     port_args: PortArgs,
+    # 用哪张 GPU。
     gpu_id: int,
+    # 张量并行编号，决定加载权重的哪一片。
     tp_rank: int,
+    # 流水线编号，决定负责哪几层。
     pp_rank: int,
+    # 第几份 DP 副本，没有 DP 时为 None。
     dp_rank: Optional[int],
+    # 管道写端，用来汇报就绪。
     pipe_writer,
+    # 以下三个只用于日志显示。
     display_tp_rank: Optional[int] = None,
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
 ):
     # 第 1 段：在本进程里建立配置。
     # 父进程 publish 过的内容带不过来，必须重新做一遍，并补上"我是哪个 rank"。
+    # 插件不会从父进程带过来，要重新加载。
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
+    # 确定 DP 编号。
     dp_rank = resolve_spawn_dp_rank(dp_rank)
+    # 在本进程发布配置，之后 get_schedule() 等才能用。
     # Placement is needed before publish(): TP/PP select a WORLD rank;
     # ordinary DP replicas have separate WORLDs and need an explicit DP rank.
     publish(
+        # 启动参数。
         server_args,
+        # 本进程的角色是 scheduler。
         role="scheduler",
+        # 告诉配置系统"我是谁"。
         ranks=SpawnRanks(
+            # 由 tp_rank 和 pp_rank 算出全局编号。
+            # [例] tp_size=2：pp_rank=1, tp_rank=0 → 全局编号 2。
             world_rank=spawn_world_rank(server_args, tp_rank=tp_rank, pp_rank=pp_rank),
+            # 第几份副本。
             dp_rank=dp_rank,
+            # 用哪张卡。
             gpu_id=gpu_id,
         ),
     )
     # 第 2 段：进程名、日志前缀等杂事。
+    # 设置进程名、日志前缀、绑核。
     configure_scheduler_process(
+        # 启动参数。
         server_args,
+        # GPU 编号。
         gpu_id,
+        # 显示用的编号，下同。
         display_tp_rank=display_tp_rank,
         display_dp_rank=display_dp_rank,
         display_moe_ep_rank=display_moe_ep_rank,
     )
+    # 记下父进程，崩溃时要给它发信号。
     parent_process = psutil.Process().parent()
 
     # [略过] 链路追踪，默认不开。
+    # 默认不开。
     # Set up tracing
     if get_observability().enable_trace:
+        # 初始化追踪组件。
         process_tracing_init(
+            # 数据发到哪里。
             get_observability().otlp_traces_endpoint,
+            # 服务名。
             get_observability().otlp_service_name,
+            # 追踪哪些模块。
             trace_modules=get_observability().trace_modules,
         )
+        # 线程在追踪图里的名字。
         thread_label = "Scheduler"
+        # PD 分离的 prefill 端。
         if get_disagg().disaggregation_mode == "prefill":
+            # 换个名字以便区分。
             thread_label = "Prefill Scheduler"
+        # PD 分离的 decode 端。
         elif get_disagg().disaggregation_mode == "decode":
+            # 换个名字以便区分。
             thread_label = "Decode Scheduler"
+        # 登记名字和各种编号。
         trace_set_thread_info(thread_label, tp_rank, dp_rank, pp_rank)
 
     # 第 3 段：建调度器 → 汇报就绪 → 进入循环。
+    # 先设为 None：如果构造失败，下面的清理代码才能判断"还没建好"。
     # Create a scheduler and run the event loop
     scheduler = None
+    # 记录是否出过异常，决定最后的退出码。
     hit_exception = False
     try:
         # 最慢的一步：加载权重、开辟 KV 池、录制 CUDA graph 都在这里面。
@@ -7289,9 +7434,11 @@ def run_scheduler_process(
 
         # [并发] 父进程正在 _wait_for_scheduler_ready 里等这条消息。
         #        必须在进入循环之前发，因为循环不会返回。
+        # 内容包括 "status": "ready"、最大输入长度、KV 总容量等。
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())
 
+        # 进入调度循环，一直停在这里，直到收到关闭命令。
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
 
@@ -7299,35 +7446,54 @@ def run_scheduler_process(
     # 一张卡出错，其他卡会卡在多卡通信里等它，所以要通知父进程把整组进程都关掉。
     except Exception:
         logger.error(f"Scheduler hit an exception: {traceback.format_exc()}")
+        # 记下来，最后要用非 0 退出码。
         hit_exception = True
+        # 调度器已经建好才有请求可保存。
         if scheduler is not None:
+            # [略过] 仅 Rust 服务模式：把正在处理的请求写进文件，方便复现问题。
             scheduler.dump_requests_before_crash()
+        # 通知父进程：我崩了。父进程收到后会关闭整个引擎。
         parent_process.send_signal(signal.SIGQUIT)
+        # 默认为 False，要用户自己打开。
         # Opt-in: SIGKILL the pgroup so sibling ranks don't spew thousands
         # of NCCL/TCPStore tracebacks before they finally die.
         if envs.SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION.get():
             try:
+                # 直接杀掉整个进程组，避免其他卡刷出大量无用的报错。
                 os.killpg(os.getpgrp(), signal.SIGKILL)
+            # 杀不掉也没关系，
             except Exception:
+                # 忽略即可，父进程还会再清理一遍。
                 pass
     finally:
         # 第 5 段：退出前的清理。正常退出和崩溃都会走到。
+        # 调度器没建好就没有东西要清理。
         if scheduler is not None:
+            # [略过] 关闭性能指标的发送线程，把剩余数据发完。
             # FPM has a background ZMQ publisher thread that needs explicit
             # teardown to flush queued metrics and close the socket cleanly.
             scheduler.metrics_reporter._shutdown_fpm()
+            # [略过] 如果有"异步把结果从 GPU 搬到 CPU"的线程，
             # Stop the async D2H copy worker thread if any.
             if scheduler.async_d2h_worker is not None:
+                # 就停掉它。
                 scheduler.async_d2h_worker.shutdown()
+                # 清空引用。
                 scheduler.async_d2h_worker = None
+            # 只有正常关闭才做下面几步。崩溃时 GPU 可能已经卡死，再去操作会跟着卡住。
             # Graceful path only: on the exception path the GPU may be wedged
             # and the synchronize() in destroy() could itself hang.
             if scheduler.gracefully_exit:
+                # 释放 CPU 侧的资源，例如锁页内存。
                 scheduler.release_host_resources()
+                # [略过] 释放 AMD 多机通信占用的空间。
                 close_custom_all_reduce()
+                # 断开多卡通信。必须最后做，因为前面的步骤可能还要用。
                 # Last: anything above may still need a working communicator.
                 abort_distributed_environment()
 
+    # 出过异常，
     # SubprocessWatchdog treats exit code 0 as a clean shutdown, so a crash must not exit 0.
     if hit_exception:
+        # 就以 1 退出。看门狗会把 0 当作正常关闭。
         sys.exit(1)
