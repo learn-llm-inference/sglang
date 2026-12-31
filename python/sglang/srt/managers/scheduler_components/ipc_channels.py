@@ -1,3 +1,9 @@
+# ============================================================
+# 【这个文件管什么】调度器和外界通信用的 ZMQ socket，都在这里创建。
+# 【在全局的位置】Scheduler.init_ipc_channels → SchedulerIpcChannels.create
+# 【对照 nano-vllm】没有对应物。nano-vllm 的调度器就在主进程里，直接函数调用。
+# ============================================================
+
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Union
 
@@ -13,6 +19,18 @@ if TYPE_CHECKING:
     )
 
 
+# 【一句话】调度器的全部收发通道。
+# 【谁创建，活多久】Scheduler 初始化时创建，每个进程一份。
+# [图] 各进程间的连线（PUSH 只能发，PULL 只能收）：
+#
+#   TokenizerManager --PUSH--> scheduler_input_ipc --PULL--> Scheduler (rank 0)
+#          ^                                                      |
+#          |                                                      | PUSH
+#         PULL                                                    v
+#   tokenizer_ipc <--PUSH-- DetokenizerManager <--PULL-- detokenizer_ipc
+#
+# [坑] 只有带头的 rank 有收发请求的 socket（不开 DP 时就是 rank 0），其他都是 None。
+#      其他 rank 的请求靠带头的 rank 广播得来，见 request_receiver.py。
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SchedulerIpcChannels:
     recv_from_tokenizer: Union[zmq.Socket, "ScriptedTokenizerRecvProxy"]
@@ -33,6 +51,7 @@ class SchedulerIpcChannels:
     ) -> "SchedulerIpcChannels":
         context = zmq.Context(2)
 
+        # 只有负责收发的 rank 才建 socket。
         if is_rank_zero:
             recv_from_tokenizer = get_zmq_socket(
                 context, zmq.PULL, port_args.scheduler_input_ipc_name, False
@@ -45,13 +64,16 @@ class SchedulerIpcChannels:
                 recv_from_tokenizer = ScriptedTokenizerRecvProxy(
                     underlying=recv_from_tokenizer
                 )
+            # Engine 直接调用调度器方法（例如保存权重）时走这条线，与普通请求分开。
             recv_from_rpc = get_zmq_socket(
                 context, zmq.DEALER, port_args.rpc_ipc_name, False
             )
 
+            # 控制类请求的回复不需要反分词，直接发回 TokenizerManager。
             send_to_tokenizer_raw = get_zmq_socket(
                 context, zmq.PUSH, port_args.tokenizer_ipc_name, False
             )
+            # 生成的 token 从这里发出。用户只要 token id 时，跳过反分词进程直接发回去。
             if skip_tokenizer_init:
                 # No decode work: send outputs straight to the tokenizer side
                 # (MultiTokenizerRouter fans out when tokenizer_worker_num > 1).
@@ -69,6 +91,8 @@ class SchedulerIpcChannels:
         else:
             recv_from_tokenizer = None
             recv_from_rpc = None
+            # 其他 rank 放一个空壳：调用发送什么也不做。
+            # 这样各 rank 能执行同一份代码，不必到处写 if rank == 0。
             send_to_tokenizer = SenderWrapper(None)
             send_to_detokenizer = SenderWrapper(None)
 
