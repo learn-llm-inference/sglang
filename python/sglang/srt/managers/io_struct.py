@@ -454,7 +454,7 @@ class GenerateReqInput:
     # Typed as Any to avoid Pydantic/FastAPI schema errors (PositionalEmbeds contains torch.Tensor).
     positional_embed_overrides: Any = None
 
-    # [略过] 以下五项用于 PD 分离（阶段 13）。prefill 端的地址。
+    # [略过] 以下五项用于 PD 分离（阶段 12）。prefill 端的地址。
     # For disaggregated inference
     bootstrap_host: Optional[Union[List[Optional[str]], str]] = None
     # [略过] prefill 端的端口。
@@ -1951,7 +1951,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Embedding overrides to place at specific token positions.
     positional_embed_overrides: Optional[PositionalEmbeds] = None
 
-    # [略过] 以下五项用于 PD 分离（阶段 13）。prefill 端的地址。
+    # [略过] 以下五项用于 PD 分离（阶段 12）。prefill 端的地址。
     # For disaggregated inference
     bootstrap_host: Optional[str] = None
     # [略过] prefill 端的端口。

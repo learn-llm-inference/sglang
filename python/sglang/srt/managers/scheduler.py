@@ -531,193 +531,304 @@ class Scheduler(
 ):
     """A scheduler that manages a tensor parallel GPU worker."""
 
+    # [略过] 开了某种多卡分摊 KV 缓存的方式后，总容量是单卡的几倍。默认 1。
     # Logical-to-physical KV capacity ratio; defaults to 1 before pool init.
     kv_shard_widening: int = 1
+    # [略过] 内嵌的 Rust 服务，默认没有。
     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
     # class-level default, so it reads as None before __init__ gets that far.
     rust_server: Optional[RustServer] = None
+    # [略过] prefill 切成一段段时，每段长度要对齐到多少的倍数。None 表示不用对齐。
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
 
+    # 上次"卡住时上报"的时间。初值是负无穷，保证第一次一定会报。
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
+    # [略过] 调试用：计算 KV 缓存的校验值。
     kv_checksum_computer: Optional[KvChecksumComputer] = None
+    # [略过] 长文档 OCR 专用，其他模型都是 None。
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    # [略过] 在前向之前补全输入 token，重叠调度时用（阶段 10）。
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
+    # [略过] 是否把调度决定写到日志。
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
+    # [略过] 上次没有选出请求时的原因，避免重复写日志。
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
 
+    # 【干什么】创建调度器，把它需要的零件一个个准备好。
+    # 【何时被调用】run_scheduler_process 里，每个调度器进程只调用一次，
+    # 要等模型加载完才返回。
+    # [图] 主要步骤（按执行顺序）：
+    #        读取配置 ─▶ 建立多卡通信 ─▶ 连接 ZMQ ─▶ 分词器
+    #          ─▶ init_model_worker  加载模型权重（最慢）
+    #          ─▶ build_kv_cache     分配 KV 缓存
+    #          ─▶ 运行状态、调度策略、重叠调度
+    #          ─▶ 消息处理表、收发组件
+    # [坑] 顺序不能随便换。例如 KV 缓存必须在模型加载之后分配：
+    #      权重占了多少显存，才知道还剩多少可以给缓存。
+    # [对照 nano-vllm] 相当于 LLMEngine、Scheduler、
+    #                  ModelRunner 三者的 __init__ 合在一起。
+    # 怎么读：先看懂上图中的几步；其余 init_xxx 大多是可选功能，知道名字就行。
     def __init__(
         self,
+        # 启动参数。
         server_args: ServerArgs,
+        # 各种地址和端口。
         port_args: PortArgs,
     ):
+        # 记下开始时间，最后统计启动用了多久。
         # NOTE: KEEP THE FOLLOWING CODE STYLE for this function:
         # Keep __init__ as an orchestrator: sequence init_* and maybe_init_* calls
         # with minimal glue. Move substantial component-specific logic into
         # dedicated methods instead of adding inline blocks here.
         self.init_startup_timing_begin()
+        # 标记：正在启动。
         self.is_initializing = True
+        # 已经做过多少次前向。看门狗靠它判断调度器有没有卡住。
         # init_soft_watchdog starts a daemon thread that reads these on its first tick.
         self.forward_ct: int = 0
+        # 心跳次数。在一步里等待太久时，用它告诉看门狗"我还活着"。
         # Beats while the scheduler waits inside a step (`feed_watchdog`).
         self.watchdog_heartbeats: int = 0
+        # 到目前为止处理过多少个 prefill token。有一种排队策略用它衡量请求等了多久。
         # Prefill tokens processed so far; used as the aging axis for the HRRN scheduling policy. Reqs snapshot this at waiting_queue entry.
         self.processed_tokens_counter: int = 0
+        # 正在执行的 batch，只给调试用。
         self.cur_batch_for_debug: Optional[ScheduleBatch] = None
+        # 尽早启动"软看门狗"，这样启动过程卡住也能发现。
         self.init_soft_watchdog()
 
+        # 保存启动参数。
         # Parse args
         self.server_args = server_args
+        # 多卡通信用的端口。
         self.nccl_port = port_args.nccl_port
+        # 排队策略：先来先服务，还是优先挑缓存命中多的，等等。
         self.schedule_policy = get_schedule().schedule_policy
+        # 是否开启优先级调度。
         self.enable_priority_scheduling = get_schedule().enable_priority_scheduling
+        # 没开优先级调度时，如果请求带了优先级，是否直接拒绝。
         self.abort_on_priority_when_disabled = (
             get_schedule().abort_on_priority_when_disabled
         )
+        # 优先级的数字小的先执行，还是大的先执行。
         self.schedule_low_priority_values_first = (
             get_schedule().schedule_low_priority_values_first
         )
+        # 优先级要高出多少，才允许抢占正在运行的请求。
         self.priority_scheduling_preemption_threshold = (
             get_schedule().priority_scheduling_preemption_threshold
         )
+        # 是否开启 LoRA。
         self.enable_lora = get_lora().enable_lora
+        # 是否边计算边加载 LoRA。
         self.enable_lora_overlap_loading = get_lora().enable_lora_overlap_loading
+        # 一个 batch 里最多用几种 LoRA。
         self.max_loras_per_batch = get_lora().max_loras_per_batch
+        # 是否开启重叠调度：GPU 计算时，CPU 同时准备下一步。默认开启，阶段 10 细讲。
         self.enable_overlap = (
             not get_schedule().disable_overlap_schedule and not use_mlx()
         )
+        # [略过] 苹果 MLX 后端用的重叠调度。
         self.enable_overlap_mlx = (
             not get_schedule().disable_overlap_schedule and use_mlx()
         )
+        # 是否不加载分词器。
         self.skip_tokenizer_init = get_serving().skip_tokenizer_init
+        # 流式输出时，每生成几个 token 返回一次。
         self.stream_interval = get_serving().stream_interval
+        # [略过] 用哪种投机解码算法（阶段 14）。
         self.spec_algorithm = SpeculativeAlgorithm.from_string(
             get_spec().speculative_algorithm
         )
+        # KV 缓存一页有多少个 token。1 表示按单个 token 管理。
         self.page_size = get_schedule().page_size
+        # [略过] 是否开启 HiCache 多级缓存（阶段 13）。
         self.enable_hierarchical_cache = get_memory().enable_hierarchical_cache
+        # [略过] 是否使用 LMCache（外部的 KV 缓存项目）。
         self.enable_lmcache = get_memory().enable_lmcache
+        # [略过] 多轮会话专用的缓存。
         self.enable_session_radix_cache = get_memory().enable_session_radix_cache
+        # [略过] HiCache 是否接了外部存储。
         self.enable_hicache_storage = get_memory().hicache_storage_backend is not None
+        # [略过] 是否让外部程序管理缓存数据的读写。
         self.enable_unified_cache_external_linker = (
             get_memory().enable_unified_cache_external_linker
         )
+        # [略过] PD 分离的 decode 端是否也用多级缓存。
         self.enable_decode_hicache = (
             get_disagg().disaggregation_decode_enable_radix_cache
             and self.enable_hierarchical_cache
         )
+        # 一次最多从 ZMQ 收多少条请求。
         self.max_recv_per_poll = envs.SGLANG_SCHEDULER_MAX_RECV_PER_POLL.get()
+        # [略过] 强制限制每条请求最多生成多少 token。
         self.max_new_tokens_limit = envs.SGLANG_MAX_NEW_TOKENS_LIMIT.get()
+        # [略过] 是否使用 HiSparse（一种稀疏注意力的缓存方式）。
         self.enable_hisparse = get_memory().enable_hisparse
+        # 是否开启注意力 DP。
         self.attn_dp_enabled = get_parallel().attn_dp_enabled
+        # [略过] 是否把多种缓存放进同一块显存里管理。
         self.enable_unified_memory = get_memory().enable_unified_memory
 
+        # 第 1 步：读取模型配置（层数、隐藏维度、上下文长度等）。
         # Init model configs
         self.init_model_config()
 
+        # [略过] 昇腾显卡专用。
         # Init ZBAL, switch allocator should before any torch alloc action
         self.init_zbal_on_npu()
 
+        # 第 2 步：建立多卡通信组。每张卡都要执行到这里，互相等到齐。
         bootstrap.init_parallel_runtime(
             server_args=server_args,
             device=get_device().device,
             dist_port=self.nccl_port,
         )
+        # [略过] 按模型大小准备好 DP 通信用的缓冲区。
         bootstrap.init_layer_runtime(model_config=self.model_config)
 
+        # 准备指标收集器。
         # Init metrics stats
         self.init_metrics_collector()
 
+        # 第 3 步：连接 ZMQ，用来和主进程、detokenizer 收发消息。
         # Init inter-process communication
         self.init_ipc_channels(port_args)
+        # 空闲时休眠，避免 CPU 一直空转。
         self.init_idle_sleeper()
 
+        # 第 4 步：加载分词器。
         # Init tokenizer
         self.init_tokenizer()
 
+        # [略过] MoE 和特殊量化用的设置。
         # Init moe config and GEMM config (FP8 GEMM, etc.)
         self.init_moe_gemm_config()
 
+        # [略过] Mamba 类模型用的设置。
         # Init mamba backend
         self.init_mamba_backend()
 
+        # [略过] 测试用。
         # Must precede init_model_worker: revert targets like _init_pools run during it,
         # so patching them afterwards is a no-op.
         maybe_revert_pr_fix()
 
+        # 第 5 步：加载模型权重。这是启动中最慢的一步。
         # Launch a model worker and draft model worker if using speculative decoding
         self.init_model_worker()
 
+        # 测试用：故意卡住，检查看门狗是否有效。
         if (t := envs.SGLANG_TEST_STUCK_SCHEDULER_INIT.get()) > 0:
+            # 睡 t 秒。
             time.sleep(t)
 
+        # [略过] 准备 LoRA 编号和名字的对照表。
         # Init cache and memory pool
         self.init_kv_event_lora_names()
+        # 第 6 步：分配 KV 缓存，创建 radix tree。阶段 5、6 细讲，这里只看它返回什么。
         result = kv_cache_builder.build_kv_cache(
+            # 启动参数。
             server_args=self.server_args,
+            # 模型配置。
             model_config=self.model_config,
+            # 模型执行器，从它那里知道还剩多少显存。
             tp_worker=self.tp_worker,
+            # 一页多少个 token。
             page_size=self.page_size,
+            # [略过] 投机解码算法。
             spec_algorithm=self.spec_algorithm,
+            # 是否开启指标。
             enable_metrics=get_observability().enable_metrics,
+            # [略过] 是否通知缓存变化，只由带头的 rank 发。
             enable_kv_cache_events=bool(
                 get_observability().kv_events_config
                 and get_parallel().pp_rank == 0
                 and get_parallel().attn_tp_rank == 0
                 and get_parallel().attn_cp_rank == 0
             ),
+            # [略过] 通知用哪种格式。
             dynamo_kv_event_format=uses_dynamo_format(
                 get_observability().kv_events_config
             ),
+            # [略过] LoRA 名字表。
             kv_event_lora_names=self.kv_event_lora_names,
+            # [略过] 是否开启多级缓存。
             enable_hierarchical_cache=self.enable_hierarchical_cache,
+            # [略过] 草稿模型的多级缓存安排。
             hicache_draft_plan=(
                 self.draft_worker.hicache_draft_plan
                 if self.draft_worker is not None
                 else None
             ),
+            # [略过] 草稿模型的窗口范围。
             draft_window_reaches=(
                 self.draft_worker.draft_window_reaches
                 if self.draft_worker is not None
                 else None
             ),
         )
+        # [略过] 模型是否混用普通注意力和滑动窗口注意力。
         self.is_hybrid_swa = result.is_hybrid_swa
+        # [略过] 模型是否混用注意力和 Mamba。
         self.is_hybrid_ssm = result.is_hybrid_ssm
+        # [略过] 滑动窗口有多大。
         self.sliding_window_size = result.sliding_window_size
+        # [略过] 普通注意力层能缓存多少 token。
         self.full_tokens_per_layer = result.full_tokens_per_layer
+        # [略过] 滑动窗口层能缓存多少 token。
         self.swa_tokens_per_layer = result.swa_tokens_per_layer
+        # 表格：每条请求的第 i 个 token，KV 存在哪个位置。
         self.req_to_token_pool = result.req_to_token_pool
+        # 分配器：哪些位置空着、怎么分配和回收。
         self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
+        # 一页的大小，默认和 page_size 相同。
         self.logical_page_size = self.page_size
+        # [略过] 用了上下文并行，每张卡只存一部分。
         if is_cp_sharded_padded():
+            # [略过] 从整体看，一页要乘以卡数。
             self.logical_page_size *= get_cp_strategy().cp_size
+        # [略过] 见类开头的 kv_shard_widening。
         self.kv_shard_widening = page_interleave_shard_size(
             self.token_to_kv_pool_allocator
         )
+        # 是否关闭了前缀缓存。
         self.disable_radix_cache = result.disable_radix_cache
+        # 前缀缓存，也就是 radix tree。阶段 6 细讲。
         self.tree_cache = result.tree_cache
+        # [略过] 多级缓存。
         if self.enable_hierarchical_cache:
+            # [略过] 负责在显存和内存之间搬数据的对象。
             cache_controller = self.tree_cache.cache_controller
+            # [略过] 存在。
             if cache_controller is not None:
+                # [略过] 让搬运等前向计算写完再开始。
                 cache_controller.load_fence_stream = (
                     self.tp_worker.model_runner.forward_stream
                 )
+                # [略过] 同上，用于写出。
                 cache_controller.write_fence_stream = (
                     self.tp_worker.model_runner.forward_stream
                 )
+        # 把启动后就不会变的数值写进指标，例如 KV 缓存容量。
         self.emit_metrics_constants()
+        # [略过] 昇腾显卡专用。
         self.maybe_init_hccl_dp_prewarm()
 
+        # [略过] 调试用的检查工具。
         if (c := self.tp_worker.model_runner.canary_manager) is not None:
+            # [略过] 让它也检查 radix tree。
             c.attach_radix_cache(self.tree_cache)
 
+        # [略过] HiSparse 用的协调器。
         self.init_hisparse_coordinator()
 
+        # [略过] 记录"KV 搬运是否会等前向完成"。
         # Prefill read-done lets the schedule stream run ahead of the forward that
         # writes a stashed chunk. The cache controller's fence streams above order
         # its copies behind that forward; the decode offload controller has none.
@@ -727,34 +838,47 @@ class Scheduler(
             and not decode_offloads_kvcache()
         )
 
+        # 第 7 步：创建等待队列、正在运行的 batch 等。调度的核心状态都在这里，
+        # 阶段 2 细讲。
         # Init running status
         self.init_running_status()
+        # 暂停状态，默认没有暂停。
         self.init_pause_state()
 
+        # 长 prompt 切成一段段处理的设置（阶段 9）。
         # Init chunked prefill
         self.init_chunked_prefill()
+        # [略过] 流水线并行时，自动调整每段的长度。
         self.maybe_init_dynamic_chunk_sizer()
 
+        # [略过] 扩散语言模型用。
         # Init diffusion LLM
         self.init_diffusion_llm()
 
+        # 指标报告器：定期写日志、更新指标。
         self.init_metrics_reporter()
+        # 各阶段耗时的统计对象。
         self.scheduler_stage_metrics = self.metrics_reporter.scheduler_stage_metrics
 
+        # [略过] 向外通知"KV 缓存有变化"的组件。
         # The Rust frontend snapshots local KV-event discovery metadata while it
         # builds its typed server info, so the publisher must exist before the
         # frontend starts.
         self.init_kv_events_publisher()
 
+        # 第 8 步：创建排队策略，以及"预计每条请求还会生成多少 token"的估计值。
         # Init schedule policy and new token estimation
         self.init_schedule_policy()
 
+        # 看门狗等几个小组件。
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
 
+        # 性能分析工具。
         # Init profiler
         self.init_profiler()
 
+        # [略过] 启动内嵌的 Rust 服务，默认不用。
         # Start the embedded Rust frontend (rank 0). Must precede
         # init_disaggregation: on PD prefill the rust api listener also serves
         # the KV bootstrap registry, and the KVManagers built there register to
@@ -764,80 +888,118 @@ class Scheduler(
         # its ingress transport.
         self.maybe_init_rust_server(port_args)
 
+        # [略过] PD 分离（阶段 12）。
         # Init prefill-decodedisaggregation
         self.init_disaggregation()
 
+        # 重叠调度需要的队列和 GPU stream（阶段 10）。
         # Init overlap schedule
         self.init_overlap()
 
+        # [略过] 长文档 OCR 专用。
         # Init Unlimited-OCR document-window hooks and crop transfer
         self.maybe_init_uocr_runtime()
 
+        # [略过] N-gram embedding 专用。
         # Init Ngram Embedding
         self.maybe_init_ngram_embedding()
 
+        # [略过] 要求每次结果完全相同时用，会设置每段长度的对齐。
         # Init prefill kv split size when deterministic inference is enabled with various attention backends
         self.init_deterministic_inference_config()
+        # [略过] 稀疏注意力要求的对齐。
         self.init_dsa_kpool_truncation_align()
+        # [略过] Mamba 要求的对齐。
         self.init_mamba_truncation_align()
+        # [略过] 检查对齐值不能大于每段的长度，否则请求会永远排队。
         self.check_truncation_align_fits_chunk()
 
+        # 负责更新权重的组件。
         self.init_weight_updater()
 
+        # 第 9 步：建立"消息类型 → 处理函数"的对照表。必须在上面的组件之后，
+        # 因为要用到它们的方法。
         # Init request dispatcher
         self.init_request_dispatcher()
 
+        # [略过] 让用不同 LoRA 的请求轮流得到执行机会。
         # Init LoRA drainer for fair scheduling
         self.init_lora_drainer()
 
+        # [略过] 边计算边加载 LoRA 的组件。
         # Init LoRA overlap loader
         self.init_lora_overlap_loader()
 
+        # [略过] 按格式输出（JSON 等）的组件（阶段 14）。
         # Init the grammar backend for constrained generation
         self.init_grammar_manager()
 
+        # [略过] 测试用。
         self.maybe_init_scripted_scheduler_hook()
 
+        # [略过] 限制图片特征占用的显存。
         self.maybe_init_mm_feature_receive_budget()
 
+        # 注意力 DP 用的组件：让各个 DP 副本步调一致（阶段 11）。
         self.init_dp_attn_adapter()
 
+        # 统计 KV 缓存用了多少。
         self.init_pool_stats_observer()
 
+        # 检查有没有内存泄漏：空闲时，所有 KV 位置都应该已经归还。
         self.init_invariant_checker()
+        # 空闲时减少垃圾回收开销的组件。
         self.init_gc_freezer()
 
+        # [略过] 向外部路由器报告负载。
         self.init_load_publisher()
 
+        # 统计本调度器有多忙，供 DP 分配请求时参考。
         self.init_load_inquirer()
 
+        # [略过] 记录每段 KV 是用哪个版本的权重算的。
         self.init_kv_weight_version_tracker()
 
+        # 第 10 步：把结果发给 detokenizer 的组件。
         self.init_output_streamer()
 
+        # [略过] beam search 用。
         self.init_beam_coordinator()
 
+        # 负责结束请求并释放它占用的资源。
         self.init_request_retirer()
 
+        # [略过] 有些结果要等别的事情完成才能发出，暂存在这里。
         self.init_deferred_responses()
 
+        # 接收请求并广播给所有卡的组件（阶段 1 已经读过）。
         self.init_request_receiver()
 
+        # [略过] PD 分离的 decode 端把 KV 搬到内存的组件。
         self.maybe_init_decode_offload_manager()
 
+        # 处理前向结果的组件：接上新 token、判断是否结束（阶段 2）。
         self.init_batch_result_processor()
 
+        # 查询和修改内部状态的组件。
         self.init_internal_state()
 
+        # [略过] 调试用：检查各张卡的调度结果是否一致。
         self.init_rank_consensus_checker()
 
+        # 启动完成。
         self.is_initializing = False
+        # 统计各步骤用了多少时间。
         self.init_startup_timing_summary()
 
+    # 【干什么】记下启动的开始时间。
     def init_startup_timing_begin(self) -> None:
+        # perf_counter 适合计算时间差。
         self.scheduler_startup_begin = time.perf_counter()
 
+    # 【干什么】汇总启动各步骤的耗时。
     def init_startup_timing_summary(self) -> None:
+        # 组装耗时信息。
         self.startup_time = build_scheduler_startup_time(
             target_load_weight=self.tp_worker.weight_load_time,
             draft_load_weight=(
@@ -852,7 +1014,9 @@ class Scheduler(
                 else self.draft_worker.graph_time_usage
             ),
         )
+        # [略过] 有内嵌的 Rust 服务。
         if self.rust_server is not None:
+            # [略过] 也告诉它。
             self.rust_server.set_startup_time(self.startup_time)
 
     def maybe_init_hccl_dp_prewarm(self) -> None:
@@ -885,26 +1049,33 @@ class Scheduler(
                 get_parallel().tp_size, get_device().gpu_id, get_parallel().tp_rank
             )  # only switch allocator if is mix mode
 
+    # 【干什么】读取模型配置。
     def init_model_config(self):
+        # 根据启动参数解析，例如读取模型目录里的 config.json。
         self.model_config = ModelConfig.from_server_args(self.server_args)
+        # [略过] 昇腾显卡。
         if _is_npu:
             # make sure the page size is not larger than block_size and chunked_prefill_size on NPU backend
             # the npu backend request the defined page size to be no larger than block_size and chunked_prefill_size
             from sglang.srt.dllm.config import DllmConfig
 
+            # [略过] 扩散语言模型的配置。
             self.dllm_config = (  # For diffusion LLM
                 DllmConfig.from_server_args(self.server_args)
                 if get_exec().dllm.dllm_algorithm is not None
                 else None
             )
 
+    # 【干什么】创建指标收集器。
     def init_metrics_collector(self) -> None:
+        # 创建。只有部分 rank 会真正输出指标，具体由它自己判断。
         self.metrics_collector_context = SchedulerMetricsCollector.init_new(
             server_args=self.server_args,
             enable_priority_scheduling=self.enable_priority_scheduling,
             enable_lora=self.enable_lora,
             enable_hierarchical_cache=self.enable_hierarchical_cache,
         )
+        # 取出收集器，后面经常用。
         self.metrics_collector = self.metrics_collector_context.collector
 
     # 【干什么】建立本调度器和其他进程之间的 ZMQ 连接。
@@ -966,13 +1137,16 @@ class Scheduler(
         except Exception as e:
             logger.warning("load snapshot writer init failed: %s", e)
 
+    # 【干什么】创建"空闲休眠"组件。
     def init_idle_sleeper(self) -> None:
+        # 只有带头的 rank 收消息，所以只有它需要。并且用户要打开 sleep_on_idle。
         if (
             get_parallel().pp_rank == 0
             and get_parallel().attn_tp_rank == 0
             and get_parallel().attn_cp_rank == 0
             and get_device().sleep_on_idle
         ):
+            # 创建。
             self.idle_sleeper = IdleSleeper(
                 sockets=[
                     self.ipc_channels.recv_from_tokenizer,
@@ -980,37 +1154,62 @@ class Scheduler(
                 ],
                 can_empty_cache=lambda: not self.pause_state.paused,
             )
+        # 其他情况。
         else:
+            # 不休眠。空闲时也一直检查新消息，延迟更低，但会占满一个 CPU 核。
             self.idle_sleeper = None
 
+    # 【干什么】把本调度器的负载写出去，DP 分配请求时会用到。
     def publish_load_snapshot(self, force: bool = False):
         """Returns the LoadSnapshot it published, or None when disabled,
         throttled, or failed — so co-located sinks (the router-facing load
         publisher) can reuse it instead of walking the queues again."""
+        # 负责写的对象。
         writer = self.load_snapshot_writer
+        # 没有开启。
         if writer is None:
+            # 不用做。
             return None
+        # 不是强制发布。
         if not force:
+            # 计数加 1。
             writer.publish_counter += 1
+            # 还没到次数。每隔几次才写一次，减少开销。
             if writer.publish_counter < writer.publish_interval:
+                # 这次不写。
                 return None
+        # 计数清零。
         writer.publish_counter = 0
         try:
+            # 统计当前负载。
             load = self.load_inquirer.get_loads()
+            # 写出去。
             writer.write(load)
+            # 返回，别的地方可以直接用。
             return load
+        # 出错了。只打印警告，不影响调度。
         except Exception as e:
             logger.warning("load snapshot publish failed: %s", e)
+            # 返回 None。
             return None
 
+    # 【干什么】加载分词器。调度器主要用它判断停止条件和限制输出格式，
+    # 不负责给 prompt 分词。
     def init_tokenizer(self):
+        # 启动参数。
         server_args = self.server_args
+        # 是不是生成模型（否则是向量模型）。
         self.is_generation = self.model_config.is_generation
 
+        # 用户要求不加载。
         if self.skip_tokenizer_init:
+            # 都设为 None。
             self.tokenizer = self.processor = None
+        # 需要加载。
         else:
+            # 支持图片等的模型。
             if self.model_config.is_multimodal:
+                # 加载 processor，它同时包含分词器和图片处理器。
                 self.processor = get_processor(
                     get_serving().tokenizer_path,
                     tokenizer_mode=get_serving().tokenizer_mode,
@@ -1020,8 +1219,11 @@ class Scheduler(
                     tokenizer_backend=get_serving().tokenizer_backend,
                     model_name=get_model().model_path,
                 )
+                # 从里面取出分词器。
                 self.tokenizer = get_tokenizer_from_processor(self.processor)
+            # 纯文本模型。
             else:
+                # 只加载分词器。
                 self.tokenizer = get_tokenizer(
                     get_serving().tokenizer_path,
                     tokenizer_mode=get_serving().tokenizer_mode,
@@ -1030,16 +1232,21 @@ class Scheduler(
                     tokenizer_backend=get_serving().tokenizer_backend,
                 )
 
+        # [略过] 图片处理器，默认没有。
         # Load multimodal processor for M-RoPE fallback computation.
         self._mm_processor = None
+        # [略过] 需要时才加载：用来计算图片模型的特殊位置编码。
         if (
             self.model_config.is_multimodal
             and self.processor is not None
             and not get_disagg().language_model_only
         ):
             try:
+                # [略过] 导入所有处理器。
                 import_processors("sglang.srt.multimodal.processors")
+                # [略过] 登记相关的模型。
                 register_token_space_models()
+                # [略过] 创建处理器。
                 self._mm_processor = get_mm_processor(
                     self.model_config.hf_config,
                     server_args,
@@ -1047,28 +1254,36 @@ class Scheduler(
                     "default",
                     skip_mm_pool=True,
                 )
+            # [略过] 失败时只警告，不影响启动。
             except Exception:
                 logger.warning(
                     "Failed to load multimodal processor in scheduler; "
                     "M-RoPE fallback will not be available."
                 )
 
+        # 会输出"思考内容"的模型（例如 DeepSeek-R1）。
         if get_serving().reasoning_parser and self.tokenizer:
+            # 创建解析器，用来区分思考内容和正式回答。
             reasoning_parser = ReasoningParser(
                 model_type=get_serving().reasoning_parser,
                 stream_reasoning=False,
                 tokenizer=self.tokenizer,
             )
+            # 找到"思考结束"标记对应的 token id，例如 </think>。
             think_end_ids = reasoning_parser.detector.get_think_end_token_ids(
                 self.tokenizer
             )
+            # 找到了。
             if think_end_ids:
+                # 记到模型配置里，后面判断是否还在思考时会用。
                 self.model_config.think_end_ids = think_end_ids
+                # [略过] 有些模型会自己输出"思考开始"标记，也记下来。
                 self.model_config.self_opened_think_start_ids = (
                     reasoning_parser.detector.get_self_opened_think_start_token_ids(
                         self.tokenizer
                     )
                 )
+            # 没找到，打印警告。
             else:
                 logger.warning(
                     "Reasoning parser think_end_token %r could not be encoded; "
@@ -1076,23 +1291,32 @@ class Scheduler(
                     reasoning_parser.detector.think_end_token,
                 )
 
+            # [略过] 允许用户自己选择的"思考结束"标记。
             selectable_tokens = getattr(
                 reasoning_parser.detector,
                 "request_selectable_think_end_tokens",
                 (),
             )
+            # [略过] 有。
             if selectable_tokens:
+                # [略过] 存放结果。
                 selectable_sequences = []
+                # [略过] 逐个处理。
                 for end_token in selectable_tokens:
+                    # [略过] 变成 token id。
                     token_ids = self.tokenizer.encode(
                         end_token, add_special_tokens=False
                     )
+                    # [略过] 没有结果。
                     if not token_ids:
+                        # [略过] 报错。
                         raise ValueError(
                             f"Request-selectable reasoning terminator {end_token!r} "
                             "could not be encoded"
                         )
+                    # [略过] 加入结果。
                     selectable_sequences.append(token_ids)
+                # [略过] 去重后保存。dict.fromkeys 去重的同时能保持顺序。
                 self.model_config.request_selectable_think_end_id_sequences = [
                     list(sequence)
                     for sequence in dict.fromkeys(
@@ -1576,7 +1800,9 @@ class Scheduler(
         if is_extend:
             self._prefill_decode_interval_remaining = self.prefill_decode_interval
 
+    # 【干什么】创建指标报告器。
     def init_metrics_reporter(self) -> None:
+        # 把调度器和收集器交给它。
         # Override point for deployments that need a specialized reporter.
         self.metrics_reporter = SchedulerMetricsReporter(
             scheduler=self,
@@ -1635,30 +1861,41 @@ class Scheduler(
 
         self.new_token_ratio_tracker = NewTokenRatioTracker.from_config()
 
+    # 【干什么】告诉看门狗：我在等待，但没有卡死。
     def feed_watchdog(self) -> None:
         """Tell the watchdogs the scheduler is alive while it waits on the host
         inside a step (a page move waiting for network transfers)."""
+        # 心跳加 1，看门狗看到数字变了就知道没事。
         self.watchdog_heartbeats += 1
 
+    # 【干什么】启动软看门狗：超时只打印调用栈，不会结束程序。
     def init_soft_watchdog(self):
+        # 用户设置了超时时间。
         if (x := get_device().soft_watchdog_timeout) is not None:
+            # 创建，它在单独的线程里运行。
             self.soft_watchdog = create_scheduler_watchdog(
                 self, watchdog_timeout=x, soft=True
             )
 
+    # 【干什么】创建看门狗、显存管理、跳过接收、暂停接收这几个小组件。
     def init_watch_dog_memory_saver_input_blocker(self):
+        # 正式的看门狗：太久没有进展就打印调用栈，然后结束整个引擎。
+        # 为什么需要：多卡通信卡住时不会报错，没有它就会永远等下去。
         # Start watchdog thread
         self.watchdog = create_scheduler_watchdog(
             self, watchdog_timeout=get_device().watchdog_timeout
         )
 
+        # [略过] 临时让出显存的功能，强化学习会用到。
         # Init memory saver, profiler and metric stats
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=get_exec().features.enable_memory_saver
         )
 
+        # 不必每一步都去收新请求。设置了间隔时才创建，否则是 None。
         # Init recv skipper and input blocker
         self.recv_skipper = SchedulerRecvSkipper.maybe_create()
+        # [略过] 训练和推理共用显卡时用，默认是 None。
         self.input_blocker = (
             SchedulerInputBlocker(noop=get_parallel().attn_tp_rank != 0)
             if get_bool_env_var("SGLANG_ENABLE_COLOCATED_BATCH_GEN")
@@ -2014,114 +2251,168 @@ class Scheduler(
             f"helps."
         )
 
+    # 【干什么】建立"消息类型 → 处理函数"的对照表。
+    # 【何时被调用】启动时建立一次；process_input_requests 每收到一条消息就查一次。
+    # [图] recv_req ─▶ 看它是什么类型 ─▶ 调用右边的函数
+    # 怎么读：先看前两行（生成请求、向量请求）和 AbortReq，其余都是控制命令。
     def init_request_dispatcher(self):
+        # 列表里每一项是（消息类型，处理函数）。
         self._request_dispatcher = TypeBasedDispatcher(
             [
+                # 生成请求。最常用。
                 (TokenizedGenerateReqInput, self.handle_generate_request),
+                # 向量请求。
                 (TokenizedEmbeddingReqInput, self.handle_embedding_request),
+                # 一批生成请求。
                 (BatchTokenizedGenerateReqInput, self.handle_batch_generate_request),
+                # 一批向量请求。
                 (BatchTokenizedEmbeddingReqInput, self.handle_batch_embedding_request),
+                # 清空前缀缓存。
                 (FlushCacheReqInput, self.flush_wrapper.handle),
+                # [略过] 清空多级缓存。
                 (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
+                # [略过] 接上外部存储。
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
+                # [略过] 断开外部存储。
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
+                # 取消请求。阶段 8 细讲。
                 (AbortReq, self.abort_request),
+                # 打开会话。
                 (OpenSessionReqInput, self.open_session),
+                # 关闭会话。
                 (CloseSessionReqInput, self.close_session),
+                # [略过] 释放 OCR 文档。
                 (ReleaseUocrDocReqInput, self.release_uocr_doc),
+                # 从磁盘更新权重。往下一组都和更新权重有关，由 weight_updater 处理。
                 (
                     UpdateWeightFromDiskReqInput,
                     self.weight_updater.update_weights_from_disk,
                 ),
+                # 建立接收权重的通信组。
                 (
                     InitWeightsUpdateGroupReqInput,
                     self.weight_updater.init_weights_update_group,
                 ),
+                # 销毁通信组。
                 (
                     DestroyWeightsUpdateGroupReqInput,
                     self.weight_updater.destroy_weights_update_group,
                 ),
+                # [略过] 建立发送权重的通信组。
                 (
                     InitWeightsSendGroupForRemoteInstanceReqInput,
                     self.init_weights_send_group_for_remote_instance,
                 ),
+                # [略过] 把权重发给另一个实例。
                 (
                     SendWeightsToRemoteInstanceReqInput,
                     self.send_weights_to_remote_instance,
                 ),
+                # 开始更新权重。
                 (
                     BeginWeightUpdateReqInput,
                     self.weight_updater.begin_weight_update,
                 ),
+                # 结束更新权重。
                 (
                     EndWeightUpdateReqInput,
                     self.weight_updater.end_weight_update,
                 ),
+                # [略过] 硬件平台自己的方式。
                 (
                     PluginWeightUpdateReqInput,
                     self.weight_updater.plugin_weight_update,
                 ),
+                # 从训练进程的显卡接收权重。
                 (
                     UpdateWeightsFromDistributedReqInput,
                     self.weight_updater.update_weights_from_distributed,
                 ),
+                # 直接给张量。
                 (
                     UpdateWeightsFromTensorReqInput,
                     self.weight_updater.update_weights_from_tensor,
                 ),
+                # [略过] 从 checkpoint-engine 接收。
                 (
                     UpdateWeightsFromIPCReqInput,
                     self.weight_updater.update_weights_from_ipc,
                 ),
+                # 只改版本号。
                 (
                     UpdateWeightVersionReqInput,
                     self.handle_update_weight_version,
                 ),
+                # 按名字读取权重。
                 (
                     GetWeightsByNameReqInput,
                     self.weight_updater.get_weights_by_name,
                 ),
+                # 临时让出显存。
                 (
                     ReleaseMemoryOccupationReqInput,
                     self.weight_updater.release_memory_occupation,
                 ),
+                # 要回显存。
                 (
                     ResumeMemoryOccupationReqInput,
                     self.weight_updater.resume_memory_occupation,
                 ),
+                # 检查权重。
                 (
                     CheckWeightsReqInput,
                     self.weight_updater.check_weights,
                 ),
+                # 测试用：变慢。
                 (SlowDownReqInput, self.slow_down),
+                # [略过] 切换 PD 角色。
                 (PdRoleSwitchReqInput, self.handle_pd_role_switch),
+                # 性能分析。lambda 会在调用时才去取 profiler_manager。
                 (
                     ProfileReq,
                     lambda req: self.profiler_manager._profile(req),
                 ),
+                # 减少垃圾回收开销。
                 (FreezeGCReq, self.handle_freeze_gc),
+                # 退出。
                 (ShutdownReq, self.handle_shutdown),
+                # 查询内部状态。
                 (GetInternalStateReq, self.get_internal_state),
+                # 修改内部状态。
                 (SetInternalStateReq, self.set_internal_state),
+                # [略过] 查询多级缓存的布局。
                 (GetHiCacheL3LayoutReq, self.get_hicache_l3_cache_layout),
+                # 执行指定的方法。
                 (RpcReqInput, self.handle_rpc_request),
+                # [略过] 记录 MoE 专家使用情况。
                 (ExpertDistributionReq, self.expert_distribution_handle),
+                # 从磁盘加载 LoRA。
                 (LoadLoRAAdapterReqInput, self.load_lora_adapter),
+                # 用张量加载 LoRA。
                 (
                     LoadLoRAAdapterFromTensorsReqInput,
                     self.load_lora_adapter_from_tensors,
                 ),
+                # 卸载 LoRA。
                 (UnloadLoRAAdapterReqInput, self.unload_lora_adapter),
+                # 暂停生成。
                 (PauseGenerationReqInput, self.pause_generation),
+                # 恢复生成。
                 (ContinueGenerationReqInput, self.continue_generation),
+                # 修改日志设置。
                 (ConfigureLoggingReq, self.configure_logging),
+                # [略过] 弹性扩容。
                 (ScaleElasticEPReqInput, self.handle_scale_elastic_ep),
+                # [略过] 张量导出工具。
                 (DumperControlReqInput, self.handle_dumper_control),
+                # [略过] 添加外部语料。
                 (AddExternalCorpusReqInput, self.add_external_corpus),
+                # [略过] 删除外部语料。
                 (
                     RemoveExternalCorpusReqInput,
                     self.remove_external_corpus,
                 ),
+                # [略过] 列出外部语料。
                 (
                     ListExternalCorporaReqInput,
                     self.list_external_corpora,
@@ -2129,12 +2420,14 @@ class Scheduler(
             ]
         )
 
+    # 【干什么】准备启动信息，通过管道告诉主进程"我准备好了"。
     def get_init_info(self) -> Dict[str, Any]:
         """Return scheduler initialization info for handshake.
 
         This method provides the initialization info needed by the tokenizer manager
         and other components to verify the scheduler is ready.
         """
+        # 组装成字典：状态、KV 缓存容量、输入长度上限、启动耗时。
         result_dict = {
             "status": "ready",
             "max_total_num_tokens": self.max_total_num_tokens,
@@ -2142,33 +2435,52 @@ class Scheduler(
             "startup_time": self.startup_time,
         }
 
+        # [略过] 有内嵌的 Rust 服务。
         if self.rust_server is not None:
+            # [略过] 告诉主进程它在哪个进程里。
             # The main process waits for this process's crash dump.
             result_dict["rust_server_pid"] = os.getpid()
+        # [略过] 多级缓存的布局。
         result_dict["hicache_object_layout"] = self._hicache_l3_layout()
 
+        # [略过] 开了 gRPC。
         if get_serving().grpc_port is not None:
+            # [略过] 缓存通知的地址。
             result_dict["kv_event_sources"] = (
                 self.kv_events_publisher.local_kv_event_sources(
                     self.page_size * get_parallel().dcp_size
                 )
             )
+        # 返回。
         return result_dict
 
+    # 【干什么】退出前释放资源。
+    # 【何时被调用】run_scheduler_process 的 finally 里，正常退出时。
     def release_host_resources(self) -> None:
+        # 关闭接收请求的组件。
         self.request_receiver.close()
+        # [略过] 长文档 OCR。
         if self.uocr_runtime is not None:
+            # [略过] 关闭。
             self.uocr_runtime.close()
+        # [略过] HiSparse。
         # Release pinned host buffers in userspace on graceful shutdown; see
         # HostKVCache.destroy. Called from run_scheduler_process's finally.
         if self.hisparse_coordinator is not None:
+            # [略过] 销毁。
             self.hisparse_coordinator.destroy()
+        # 释放前缀缓存占用的内存，例如多级缓存申请的大块内存。
         self.tree_cache.release_host_resources()
+        # [略过] decode 端的 KV 搬运组件。
         if self.decode_offload_manager is not None:
+            # [略过] 释放它的内存。
             self.decode_offload_manager.release_host_resources()
+        # [略过] 释放记录 MoE 专家选择的对象。
         destroy_global_experts_capturer()
+        # [略过] 释放记录稀疏注意力选择的对象。
         destroy_global_indexer_capturer()
 
+        # [略过] 关闭一致性检查。
         rank_consensus_checker.shutdown()
 
     # 【干什么】做最后的准备，然后进入调度循环，不再返回。
@@ -2252,8 +2564,11 @@ class Scheduler(
         if self.enable_overlap or get_parallel().pp_size > 1:
             self.schedule_stream.wait_stream(self.forward_stream)
 
+    # 【干什么】统计事件循环执行了多少次。
     def increment_scheduler_iterations(self) -> None:
+        # 开了指标。
         if get_observability().enable_metrics:
+            # 次数加 1。
             self.metrics_collector.increment_scheduler_iterations()
 
     @DynamicGradMode()
@@ -2432,71 +2747,122 @@ class Scheduler(
         self.process_input_requests(recv_reqs)
         return received_reqs
 
+    # 【干什么】逐条处理这一步收到的消息。
+    # 【何时被调用】事件循环每一步的开头，在 recv_requests 之后。
+    # [图] recv_reqs ─▶ 逐条：是健康检查且正忙？─ 是 ─▶ 记下来，稍后回复
+    #                               │ 否
+    #                               ▼
+    #                     _request_dispatcher 查表，执行处理函数
+    #                               │
+    #                  有返回值？── 是 ─▶ 发回给发起者
+    #                               └ 否 ─▶ 结束（普通请求已进入等待队列）
+    # [并发] 所有 rank 收到的消息完全一样，处理顺序也一样，所以状态能保持一致。
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_REQUESTS)
     def process_input_requests(self, recv_reqs: List):
+        # 当前时间。
         now = time.monotonic()
+        # 关闭太久没有使用的会话。
         self.session_controller.maybe_reap(now)
 
+        # 逐条处理。
         for recv_req in recv_reqs:
+            # [略过] 取出里面分好词的请求。
             # Before any early exit, so every request releases its CUDA IPC pool slot.
             for tokenized_req in self._tokenized_requests(recv_req):
+                # [略过] 带了替换用的向量。
                 if tokenized_req.positional_embed_overrides is not None:
+                    # [略过] 把向量放到本进程的显卡上。
                     tokenized_req.positional_embed_overrides.reconstruct(
                         get_device().gpu_id
                     )
 
+            # [略过] 图片特征的读取错误，默认没有。
             vmm_errors = None
+            # [略过] 用共享显存传图片特征。
             if get_mm().mm_feature_transport == "cuda_vmm":
+                # [略过] 把特征读进来，并收集错误。
                 vmm_errors = self._materialize_cuda_vmm_inputs(recv_req)
 
+            # 收到健康检查，但现在有请求正在执行。
+            # 说明调度器活着，不必真的再跑一次。
             # Skip health check when server is busy — ongoing requests already carry health info.
             if is_health_check_generate_req(recv_req) and not self.is_fully_idle(
                 for_health_check=True
             ):
+                # 记下要回复谁，稍后由 maybe_send_health_check_signal 回复。
                 self.return_health_check_ipcs.append(
                     getattr(recv_req, "http_worker_ipc", None)
                 )
+                # 处理下一条。
                 continue
 
+            # [略过] 有图片特征读取失败。
             if vmm_errors is not None and any(vmm_errors):
+                # [略过] 成功的照常处理，失败的返回错误。
                 self._dispatch_tokenized_mm_requests(recv_req, vmm_errors)
+                # [略过] 处理下一条。
                 continue
 
+            # 按消息类型查表，并执行对应的函数。普通请求会进入等待队列，返回 None。
             output = self._request_dispatcher(recv_req)
+            # 没有返回值。
             if output is None:
+                # [略过] Rust 服务模式下，有些命令需要回复"收到了"。
                 output = self._rust_control_ack(recv_req)
+            # 有返回值，要发回去。
             if output is not None:
+                # 是 collective_rpc 的回复。
                 if self.rust_server is None and isinstance(output, RpcReqOutput):
+                    # 只有带头的 rank 才有这个连接。
                     if self.ipc_channels.recv_from_rpc is not None:
+                        # 直接发回 Engine。
                         sock_send(self.ipc_channels.recv_from_rpc, output)
+                # [略过] 流水线并行时的"让出显存"。
                 elif get_parallel().pp_size > 1 and isinstance(
                     output, ReleaseMemoryOccupationReqOutput
                 ):
+                    # [略过] 要等每一段都完成才能回复。
                     # Answered by the first stage once every stage has released.
                     self._pp_pass_release_verdict(output, recv_req)
+                # 其他控制命令。
                 else:
+                    # 发回 TokenizerManager。
                     self.send_control_output(output, recv_req)
 
+        # 之前有"清空缓存"的命令，因为忙没能执行，这里再试一次。
         self.flush_wrapper.check_pending()
+        # [略过] 有外部语料。
         if self.external_corpus_manager is not None:
+            # [略过] 看看是否加载完了。
             self.external_corpus_manager.check_pending_load()
 
+        # [略过] PD 分离：角色已经切换。
         # A runtime PD role switch rebuilt the disaggregation structures for a new
         # role. The response has already been sent above; now break out of the
         # current (old-role) event loop so the supervisor can re-dispatch.
         if get_disagg().enable_pd_role_switch and self._event_loop_should_restart:
+            # [略过] 清掉标记。
             self._event_loop_should_restart = False
+            # [略过] 用异常跳出当前循环，由外层按新角色重新开始。
             raise role_switch.PdRoleSwitchRestart()
 
+    # 【干什么】通知主进程"这条请求被取消了"。
+    # 用在不经过普通结果通道的请求上，例如还在排队就被取消。
     def send_abort_output(self, abort_req: AbortReq, req: Req) -> None:
         """Report a request the scheduler ends outside the output stream
         (aborted while queued, preempted, retracted or rejected)."""
+        # [略过] 调试用的记录。
         record_send(req, "abort")
+        # [略过] 内嵌的 Rust 服务。
         if self.rust_server is not None:
+            # [略过] 直接交给它。
             # The zmq tokenizer socket is not consumed in Rust mode.
             self.rust_server.push_abort(abort_req, req)
+        # 默认走这里。
         else:
+            # 让 detokenizer 忘掉这条请求。
             self.output_streamer.release_detokenize_state(req)
+            # 直接发给主进程，不经过 detokenizer。
             self.ipc_channels.send_to_tokenizer.send_output(abort_req, req)
 
     # The control requests whose handlers return nothing: Python's
@@ -2510,34 +2876,49 @@ class Scheduler(
         CloseSessionReqInput,
     )
 
+    # [略过] 【干什么】Rust 服务模式：给没有返回值的命令补一个"收到了"。
     def _rust_control_ack(self, recv_req):
         """The reply the Rust frontend waits for after a no-reply control
         handler ran; None for any other request, and under the Python frontend."""
+        # [略过] 不是需要补回复的命令。
         if not isinstance(recv_req, self._RUST_ACKED_CONTROL_REQUESTS):
+            # [略过] 不用补。
             return None
+        # [略过] 只有 Rust 模式才补。
         return ControlAckOutput() if self.rust_server is not None else None
 
+    # 【干什么】把控制命令的结果发回去。
     def send_control_output(self, output, recv_req) -> None:
         """Answer a control request, at dispatch or later (a deferred flush)."""
+        # [略过] 内嵌的 Rust 服务。
         if self.rust_server is not None:
+            # [略过] 直接交给它。
             # Embedded Rust server: every control-request response goes
             # back through the egress ring (the zmq tokenizer socket is
             # not consumed); the Rust api_server shapes it per-endpoint.
             self.rust_server.push_control_output(recv_req, output)
+        # 默认走这里。
         else:
+            # 发给主进程。传入 recv_req 是为了知道该回复哪个 tokenizer 进程。
             self.ipc_channels.send_to_tokenizer.send_output(output, recv_req)
 
+    # 【干什么】不管是单条还是一批，都统一成元组返回，方便循环处理。
     @staticmethod
     def _tokenized_requests(recv_req):
+        # 单条请求。
         if isinstance(
             recv_req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)
         ):
+            # 变成只有一项的元组。
             return (recv_req,)
+        # 一批请求。
         if isinstance(
             recv_req,
             (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput),
         ):
+            # 变成元组。
             return tuple(recv_req)
+        # 控制命令，里面没有请求。
         return ()
 
     def _gather_vmm_materialization_errors(
@@ -2676,10 +3057,12 @@ class Scheduler(
         else:
             self.scripted_scheduler_hook = None
 
+    # [略过] 【干什么】本 rank 是否要内嵌 Rust 服务。
     def _hosts_rust_server(self) -> bool:
         """Whether this scheduler rank embeds the Rust server (rank 0 only) —
         and with it the server-process duties a Python ``TokenizerManager``
         would otherwise own (e.g. serving the PD KV bootstrap registry)."""
+        # [略过] 开启了，并且本进程是带头的 rank。
         return envs.SGLANG_RUST_SERVER.get() and (
             get_parallel().pp_rank == 0
             and get_parallel().attn_tp_rank == 0
@@ -2799,15 +3182,20 @@ class Scheduler(
         )
         self.resolve_forward_inputs = self.uocr_runtime.resolve_forward_inputs
 
+    # 【干什么】创建接收请求的组件。
     def init_request_receiver(self) -> None:
+        # 默认用这个类。
         receiver_factory = SchedulerRequestReceiver
+        # [略过] 长文档 OCR。
         if self.uocr_runtime is not None:
+            # [略过] 换成专用的。partial：提前填好一部分参数。
             receiver_factory = partial(
                 self.uocr_runtime.create_request_receiver,
                 parallel=get_parallel(),
                 attn_dp_enabled=self.attn_dp_enabled,
                 mm_feature_transport=get_mm().mm_feature_transport,
             )
+        # 创建。get_last_batch 传的是函数而不是值，这样每次都能拿到最新的 last_batch。
         self.request_receiver = receiver_factory(
             recv_from_tokenizer=self.recv_from_tokenizer,
             recv_from_rpc=self.ipc_channels.recv_from_rpc,
@@ -2926,8 +3314,10 @@ class Scheduler(
             scheduler_stage_metrics=self.scheduler_stage_metrics,
         )
 
+    # 【干什么】创建减少垃圾回收开销的组件。
     def init_gc_freezer(self) -> None:
         """Freeze the heap when idle; warn on heap growth and frozen garbage."""
+        # 空闲多少秒后执行，由配置决定。
         self.gc_freezer = GCFreezer(
             freeze_on_idle_secs=get_device().gc_freeze_on_idle_secs
         )
@@ -3023,7 +3413,9 @@ class Scheduler(
             req_to_token_pool=self.req_to_token_pool,
         )
 
+    # 【干什么】创建把结果发给 detokenizer 的组件。
     def init_output_streamer(self) -> None:
+        # 创建，并传入它需要的零件。
         self.output_streamer = self.get_output_streamer_class()(
             send_to_detokenizer=self.ipc_channels.send_to_detokenizer,
             tree_cache=self.tree_cache,
@@ -3039,10 +3431,14 @@ class Scheduler(
             uocr_runtime=self.uocr_runtime,
         )
 
+    # 【干什么】用哪个类。子类可以改掉它。
     def get_output_streamer_class(self) -> type[SchedulerOutputStreamer]:
+        # 默认的类。
         return SchedulerOutputStreamer
 
+    # [略过] 【干什么】创建"延后发送结果"的组件。
     def init_deferred_responses(self) -> None:
+        # [略过] 创建，并告诉它失败时怎么取消请求。
         self.deferred_responses = DeferredResponses(
             disaggregation_mode=self.disaggregation_mode,
             output_streamer=self.output_streamer,
@@ -3052,8 +3448,10 @@ class Scheduler(
             ),
         )
 
+    # [略过] 【干什么】先不发送这条请求的结果，等 completion 完成。
     def defer_response(self, req: Req, completion: ResponseCompletion) -> None:
         """Hold a finished response until completion; see deferred_output."""
+        # [略过] 交给组件。
         self.deferred_responses.defer(req, completion)
 
     def init_beam_coordinator(self) -> None:
@@ -3068,7 +3466,9 @@ class Scheduler(
             future_map=self.future_map,
         )
 
+    # 【干什么】创建负责结束请求的组件。
     def init_request_retirer(self) -> None:
+        # 结束一条请求要释放 KV、通知主进程等，这里传入需要的零件。
         self.request_retirer = RequestRetirer(
             tree_cache=self.tree_cache,
             beam_coordinator=self.beam_coordinator,
@@ -3116,7 +3516,9 @@ class Scheduler(
             still_in_batch=self.still_in_batch,
         )
 
+    # 【干什么】创建查询和修改内部状态的组件。
     def init_internal_state(self) -> None:
+        # 直接传入调度器自己，它需要读取各种状态。
         self.internal_state = SchedulerInternalStateController(
             scheduler=self,
             record_step_time=RECORD_STEP_TIME,
@@ -3848,15 +4250,20 @@ class Scheduler(
         # the same match here or the stages' trees drift apart in between.
         req.init_next_round_input(self.tree_cache, cow_mamba=False)
 
+    # 【干什么】处理一批生成请求。
     def handle_batch_generate_request(
         self,
+        # 一批分好词的请求。
         recv_req: BatchTokenizedGenerateReqInput,
     ):
         """Handle optimized batch generate request."""
         logger.debug(f"Processing batch generate request with {len(recv_req)} requests")
 
+        # 逐条处理。
         # Process each request in the batch
         for tokenized_req in recv_req:
+            # 和单条请求走同一个函数。合成一批只是为了减少收发次数，
+            # 会不会一起执行由调度决定。
             self.handle_generate_request(tokenized_req)
 
     def _prefetch_kvcache(self, req: Req, storage_hit_end: Optional[int] = None):
@@ -4022,10 +4429,13 @@ class Scheduler(
         else:
             raise ValueError(f"Invalid {self.disaggregation_mode=}")
 
+    # 【干什么】请求不合法，直接返回 400，不进入队列。
     def _reject_bad_request(self, req: Req, error_msg: str) -> None:
         """Return a validation error as a 400 without running the model."""
         logger.error(f"{error_msg}, {req.rid=}")
+        # 标记为中止，并写上原因。
         prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
+        # 结束它，并把结果发出去。
         self.request_retirer.retire_unadmitted(req)
 
     def _set_or_validate_priority(self, req: Req) -> bool:
@@ -4268,8 +4678,10 @@ class Scheduler(
         req.logprob_start_len = -1
         self._add_request_to_queue(req)
 
+    # 【干什么】处理一批向量请求。
     def handle_batch_embedding_request(
         self,
+        # 一批分好词的请求。
         recv_req: BatchTokenizedEmbeddingReqInput,
     ):
         """Handle optimized batch embedding request."""
@@ -4277,8 +4689,10 @@ class Scheduler(
             f"Processing batch embedding request with {len(recv_req)} requests"
         )
 
+        # 逐条处理。
         # Process each request in the batch
         for tokenized_req in recv_req:
+            # 和单条请求走同一个函数。
             self.handle_embedding_request(tokenized_req)
 
     @property
@@ -6068,37 +6482,56 @@ class Scheduler(
                 result.get_num_generated_tokens(batch_size),
             )
 
+    # 【干什么】健康检查的请求排在长 prompt 后面时，直接回复，不让它干等。
     def _ack_waiting_health_checks(self) -> None:
+        # 找出等待队列里的健康检查。
         probes = [r for r in self.waiting_queue if is_health_check_generate_req(r)]
+        # 没有；或者队列里只有健康检查，而且没有处理到一半的长 prompt。
         # A lone probe runs: its forward pass is the check. Behind a prompt or a
         # chunked prefill it would wait out every chunk, so it is acknowledged.
         if not probes or (
             len(probes) == len(self.waiting_queue) and self.chunked_req is None
         ):
+            # 让它正常执行，真的跑一次前向才最能说明问题。
             return
+        # [略过] 是不是 PD 分离的 prefill 端。
         is_prefill = self.disaggregation_mode == DisaggregationMode.PREFILL
+        # 逐条处理。
         for probe in probes:
+            # 记下要回复谁。
             self.return_health_check_ipcs.append(probe.http_worker_ipc)
+            # [略过] 调试用的记录。
             # The acknowledgement is the probe's final output.
             record_send(probe, "health_check")
+            # [略过] prefill 端。
             # Released as _abort_waiting does, without an abort to the tokenizer.
             if is_prefill:
+                # [略过] 释放传输用的资源。
                 self.release_prefill_sender(probe, abort_sender=True)
+            # 标记为结束。
             probe.finish_outside_step(FINISH_ABORT())
+            # 释放资源，从队列里移除。
             self.request_retirer.release(probe, checkpoint=False)
 
+    # 【干什么】回复之前记下的健康检查，每次调用最多回复一条。
     def maybe_send_health_check_signal(self):
+        # 有要回复的。
         if self.return_health_check_ipcs:
+            # [略过] 内嵌的 Rust 服务。
             # Return some signal for the health check.
             # This is used to prevent the health check signal being blocked by long context prefill.
             # However, one minor issue is that this code path does not check the status of detokenizer manager.
             if self.rust_server is not None:
+                # [略过] 一次回复就够，全部清空。
                 # The zmq tokenizer socket is not consumed in Rust mode. Rust
                 # probes share one heartbeat, so one acknowledgement answers
                 # every probe skipped so far.
                 self.return_health_check_ipcs.clear()
+                # [略过] 发送回复。
                 self.rust_server.push_health_ack()
+            # 默认走这里。
             else:
+                # 取出最早的一条，发回给它。
                 self.ipc_channels.send_to_tokenizer.send_output(
                     HealthCheckOutput(
                         http_worker_ipc=self.return_health_check_ipcs.popleft()
@@ -6460,7 +6893,9 @@ class Scheduler(
             success = False
         return success
 
+    # 【干什么】查询内部状态。
     def get_internal_state(self, recv_req: GetInternalStateReq):
+        # 交给组件处理。
         return self.internal_state.get_internal_state(recv_req)
 
     def _hicache_l3_layout(self) -> dict:
@@ -6578,35 +7013,54 @@ class Scheduler(
             layout=msgspec_to_builtins(self._hicache_l3_layout())
         )
 
+    # 【干什么】修改内部状态，例如运行中调整部分参数。
     def set_internal_state(self, recv_req: SetInternalStateReq):
+        # 交给组件处理。
         return self.internal_state.set_internal_state(recv_req)
 
+    # 【干什么】把权重保存到远程。由 collective_rpc 调用。
     def save_remote_model(self, **kwargs):
+        # 交给更新权重的组件。
         self.weight_updater.save_remote_model(kwargs)
 
+    # 【干什么】每张卡各自保存自己那部分权重。由 collective_rpc 调用。
     def save_sharded_model(self, **kwargs):
+        # 交给更新权重的组件。
         self.weight_updater.save_sharded_model(kwargs)
 
+    # 【干什么】执行 Engine.collective_rpc 指定的方法。
     def handle_rpc_request(self, recv_req: RpcReqInput):
         # Handle RPC requests
         logger.info(
             f"handle_rpc_request: {recv_req.method}, param: {recv_req.parameters}"
         )
 
+        # 先当作成功。
         success = True
+        # 存放异常。
         exec = None
         try:
+            # 按名字找到本对象的方法。
             func = getattr(self, recv_req.method)
+            # 有参数。
             if recv_req.parameters is not None:
+                # 带参数调用。
                 func(**recv_req.parameters)
+            # 没有参数。
             else:
+                # 直接调用。
                 func()
+        # 出错了。
         except Exception as e:
+            # 标记为失败。
             success = False
+            # 保存异常。
             exec = e
             logger.error(f"Failed to call rpc {recv_req.method}: {str(e)}")
 
+        # 等 TP 组里所有的卡都执行完，保证返回时大家都已完成。
         barrier(group=self.tp_group.cpu_group)
+        # 返回是否成功和错误信息。
         return RpcReqOutput(success=success, message="" if not exec else str(exec))
 
     def handle_update_weight_version(
@@ -7068,36 +7522,55 @@ class Scheduler(
         if self.uocr_runtime is not None:
             self.uocr_runtime.release_doc(recv_req.doc_id)
 
+    # 【干什么】空闲时休眠一会儿。
     def maybe_sleep_on_idle(self):
+        # 开启了这个功能。
         if self.idle_sleeper is not None:
+            # 最多等 1 秒，有新消息会立刻醒来。
             self.idle_sleeper.maybe_sleep()
 
+    # 【干什么】让垃圾回收不再检查现有对象，减少停顿。
     def handle_freeze_gc(self, recv_req: FreezeGCReq):
         """Handle freeze_gc request: freeze scheduler's GC and forward to detokenizer."""
+        # 本进程先做。
         freeze_gc("Scheduler", recv_req.gc_threshold)
+        # 默认有单独的 detokenizer 进程。
         # The embedded Rust server's detokenizer runs in this process, which is
         # now frozen; no detokenizer process reads the socket.
         if self.rust_server is None:
+            # 转发给它，让它也做。
             self.ipc_channels.send_to_detokenizer.send_output(recv_req, recv_req)
+        # 没有返回值，不需要回复。
         return None
 
+    # 【干什么】收到退出命令。
     def handle_shutdown(self, recv_req: ShutdownReq):
+        # 只改标记。事件循环看到后会自己结束，然后释放资源。
         # Break the event loop; the finally in run_scheduler_process releases resources.
         self.gracefully_exit = True
+        # 不需要回复。
         return None
 
+    # 【干什么】另一个 DP 副本要退出了，我也跟着退出。
+    # [并发] 各副本每一步都要互相通信。它先走，我就会一直等下去。
     def handle_peer_shutdown(self) -> None:
         # Another attention-DP rank honored a ShutdownReq in this step's MLP-sync
         # gather; leave at the same step boundary as it, before the next gather.
         logger.info("Scheduler exiting with its DP peers: a peer honored ShutdownReq")
+        # 改标记。
         self.gracefully_exit = True
 
+    # 【干什么】运行中修改日志级别。
     def configure_logging(self, recv_req: ConfigureLoggingReq):
+        # 要改级别。
         if recv_req.log_level is not None:
+            # 修改整个进程的日志级别。
             logging.getLogger().setLevel(recv_req.log_level.upper())
+        # 默认有单独的 detokenizer 进程。
         # The embedded Rust server's detokenizer runs in this process; no
         # detokenizer process reads the socket (see handle_freeze_gc).
         if self.rust_server is None:
+            # 转发给它。
             self.ipc_channels.send_to_detokenizer.send_output(recv_req, recv_req)
 
     def handle_dumper_control(self, recv_req: DumperControlReqInput):
@@ -7183,7 +7656,7 @@ def _dispatch_event_loop_once(scheduler: Scheduler):
             scheduler.event_loop_overlap_mlx()
         # 默认走这里。
         elif scheduler.enable_overlap:
-            # 重叠调度：GPU 算这一步的同时，CPU 准备下一步。阶段 6 细讲。
+            # 重叠调度：GPU 算这一步的同时，CPU 准备下一步。阶段 10 细讲。
             scheduler.event_loop_overlap()
         else:
             # 关闭重叠时的普通循环：一步一步来，最像 nano-vllm。阶段 2 先读它。
