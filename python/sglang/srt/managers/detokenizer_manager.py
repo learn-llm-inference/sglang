@@ -11,6 +11,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+
+# ============================================================
+# 【这个文件管什么】独立的反分词进程：把新 token id 变成新文本。
+# 【在全局的位置】Scheduler → 这里 → TokenizerManager
+#   收到 BatchTokenIDOutput，发出 BatchStrOutput
+# 【对照 nano-vllm】对应 generate() 最后的 tokenizer.decode(token_ids)。
+#   最大的不同：nano-vllm 等全部生成完才解码一次；这里要边生成边解码，还不能出乱码。
+# 【建议阅读顺序】event_loop → handle_batch_token_id_out → _decode_batch_token_id_output
+#   → incremental_detokenize.py 的 DetokenizeState.step
+# 【第一遍可跳过】beam search、base64 编码、多分词进程（multi_http_worker）
+# ============================================================
 """DetokenizerManager is a process that detokenizes the token ids."""
 
 import logging
@@ -78,6 +89,9 @@ from sglang.srt.utils.watchdog import Watchdog
 logger = logging.getLogger(__name__)
 
 
+# 【一句话】见文件头。
+# 【谁创建，活多久】run_detokenizer_process 创建，默认整个引擎一份。
+# 【关键字段】detokenize_state_table：rid → 该请求的解码进度
 class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
     """DetokenizerManager is a process that detokenizes the token ids."""
 
@@ -102,6 +116,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
 
     def init_ipc_channels(self, port_args: PortArgs, server_args: ServerArgs):
         context = zmq.Context(2)
+        # 从调度器收。最后一个参数 True 表示由这一端绑定地址，对方来连接。
         self.recv_from_scheduler = get_zmq_socket(
             context, zmq.PULL, port_args.detokenizer_ipc_name, True
         )
@@ -154,6 +169,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         if get_observability().enable_metrics:
             start_cpu_monitor_thread("detokenizer")
 
+    # 【干什么】登记"什么类型的消息交给哪个函数"。生成结果走 handle_batch_token_id_out。
     def init_request_dispatcher(self):
         self._request_dispatcher = TypeBasedDispatcher(
             [
@@ -165,16 +181,32 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             ]
         )
 
+    # 【干什么】进程的主循环：收一条 → 处理 → 发一条。
+    # 【何时被调用】进程启动后一直运行。
+    # 【副作用】更新各请求的解码进度；向 TokenizerManager 发文本。
+    #
+    # [图]
+    #   sock_recv --> _request_dispatcher --> handler --> sock_send
+    #       ^             (by type)                           |
+    #       +-------------------------------------------------+
+    #
+    # 为什么单独一个进程：解码是纯 CPU 工作，和调度循环抢同一个 GIL 会拖慢 GPU。
     def event_loop(self):
         """The event loop that handles requests"""
         while True:
+            # 这里是阻塞等待：没有消息就睡着，不占 CPU。与调度器不同，它没有别的事要做。
+            # 等待时停掉看门狗，因为"没消息"不等于"卡住"。
             with self.soft_watchdog.disable():
                 recv_obj = sock_recv(self.recv_from_scheduler)
             output = self._request_dispatcher(recv_obj)
+            # 有些消息处理完不需要回复（例如"释放某个请求的状态"），那就不发。
             if output is not None:
                 sock_send(self.send_to_tokenizer, output)
             self.soft_watchdog.feed()
 
+    # 【干什么】请求结束时，把触发结束的停止词从输出里去掉。
+    # [例] 停止词 "END"，输出 "hello END" → 返回 "hello "
+    #      no_stop_trim=True 时保留停止词。
     def trim_matched_stop(
         self, output: Union[str, List[int]], finished_reason: Dict, no_stop_trim: bool
     ):
@@ -213,6 +245,9 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         # If it is embedding model, no detokenization is needed.
         return recv_obj
 
+    # 【干什么】批量解码，返回每行的文本。
+    # 怎么读：一次解码很多行比逐行快；但同一次调用只能用一套参数，
+    #        所以参数不同的行要先分组。空行直接得到 ""，不送去解码。
     def _grouped_batch_decode(
         self,
         ids_list: List[List[int]],
@@ -277,6 +312,10 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             results[i] = text
         return results
 
+    # 【干什么】把这批新 token 追加到各请求的解码进度里，返回每行对应的状态。
+    # [状态] 某请求已有 decode_ids=[尾巴, 11]，新来 [12] → [尾巴, 11, 12]
+    # [坑] header（解码参数和 prompt 结尾）只在该请求的第一条输出里带来，之后靠本地记住。
+    #      状态数量有上限，超出会挤掉最早的，那个请求后面的文本就丢了（见下面的警告）。
     def _update_detokenize_states(
         self, recv_obj: BatchTokenIDOutput
     ) -> List[Optional[DetokenizeState]]:
@@ -312,11 +351,29 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             states.append(s)
         return states
 
+    # 【干什么】增量解码：算出每个请求这次新增了哪些文本。
+    # 【何时被调用】handle_batch_token_id_out，每收到一批 token。
+    # 【输入 / 输出】states 每行一个请求的解码进度；返回每行新增的文本，可能是 ""。
+    # 【副作用】推进各请求的解码位置；请求结束时释放它的状态。
+    #
+    # 不能只解码新 token，有两个原因：
+    #   1. 有些分词器单独解码一个词时会丢掉前面的空格
+    #   2. 一个汉字可能由几个 token 拼成，只解码一半会得到乱码 "\ufffd"
+    # 办法：带上前面几个 token 一起解码，解两次，再相减。
+    #
+    # [图]
+    #   decode_ids:  [ ... c1 c2 c3 | n1 n2 ]
+    #                      |-- surr --|      旧内容，当上下文（prompt 结尾或已输出的）
+    #                      |------ read ------|  上下文 + 新 token
+    #   new text = decode(read) - decode(surr)
+    #
+    # [例] surr 解码得 "Hello"，read 解码得 "Hello world" → 新增 " world"
     def _decode_batch_token_id_output(
         self, recv_obj: BatchTokenIDOutput, states: List[Optional[DetokenizeState]]
     ):
         bs = len(recv_obj.rids)
 
+        # 第 1 段：为每行准备好 read 和 surr 两串 token。
         read_ids, surr_ids, skip_list, space_list = [], [], [], []
         for i, s in enumerate(states):
             if s is None:
@@ -335,6 +392,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             skip_list.append(s.header.skip_special_tokens)
             space_list.append(s.header.spaces_between_special_tokens)
 
+        # 第 2 段：批量解码两次。解码最费时，凑成一批做比逐个请求快。
         # Decode token ids to strings
         if not self.disable_tokenizer_batch_decode:
             surr_texts = self._grouped_batch_decode(surr_ids, skip_list, space_list)
@@ -354,6 +412,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 for read, skip, space in zip(read_ids, skip_list, space_list)
             ]
 
+        # 第 3 段：逐行相减得到新增文本。半个字符怎么处理，见 DetokenizeState.step。
         # Incremental decoding
         output_strs = []
         for i in range(bs):
@@ -362,6 +421,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 output_strs.append("")
                 continue
             finished_reason = recv_obj.finished_reasons[i]
+            # [状态] 请求结束，从表里删掉它的进度。手里的 s 还能用来算最后一段。
             if finished_reason is not None:
                 self.detokenize_state_table.release(recv_obj.rids[i])
             output_strs.append(
@@ -411,10 +471,14 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                     ipcs[i] = ipc
         return ipcs
 
+    # 【干什么】处理一批 token：更新进度 → 解码 → 组装 BatchStrOutput。
+    # 怎么读：返回语句虽长，几乎都是原样照抄，真正新增的只有 output_strs。
     def handle_batch_token_id_out(self, recv_obj: BatchTokenIDOutput):
+        # [略过] 测试用：故意改错结果，检验检测机制是否有效。
         maybe_perturb_batch_token_id_out(recv_obj)
         states = self._update_detokenize_states(recv_obj)
         headers = [None if s is None else s.header for s in states]
+        # [略过] beam search。
         # Beam decoding is additive: a batch may mix beam leaders with normal
         # requests, so every item still goes through the standard decode.
         if is_beam_search_batch(recv_obj):
@@ -491,6 +555,11 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             logging.getLogger().setLevel(recv_req.log_level.upper())
 
 
+# 【干什么】反分词子进程的入口。
+# 【何时被调用】engine.py 的 _launch_detokenizer_subprocesses 启动进程后执行。
+# 怎么读：和 run_scheduler_process 是同一个套路：
+#        改进程名 → 在本进程 publish 配置 → 建对象 → 进循环。
+#        出异常就给父进程发 SIGQUIT。
 def run_detokenizer_process(
     server_args: ServerArgs,
     port_args: PortArgs,

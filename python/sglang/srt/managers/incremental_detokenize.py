@@ -1,3 +1,9 @@
+# ============================================================
+# 【这个文件管什么】边生成边解码：记住每个请求解码到哪里，每次只吐出新增的文本。
+# 【在全局的位置】DetokenizerManager._decode_batch_token_id_output 调用它
+# 【对照 nano-vllm】没有对应物。nano-vllm 等全部生成完才解码一次。
+# 【建议阅读顺序】DetokenizeState → decode_inputs → step
+# ============================================================
 """The detokenizer's incremental decoding: the DetokenizeHeader the scheduler
 builds and sends on a request's first output, and the per-request state, kept
 by rid, that turns each row's output ids into text."""
@@ -120,6 +126,13 @@ def _clamp_decode_ids(ids: List[int], vocab_size: Optional[int]) -> List[int]:
     return [t if (0 <= t and (hi is None or t < hi)) else 0 for t in ids]
 
 
+# 【一句话】一个请求的解码进度。
+# 【谁创建，活多久】收到该请求的第一条输出时创建，请求结束时删除。
+# 【关键字段】
+#   decode_ids    prompt 结尾几个 token + 目前收到的全部输出 token
+#   surr_offset   上下文从哪里开始（下图位置 1）
+#   read_offset   哪里开始是还没输出的（下图位置 2）
+#   sent_offset   已经发出去多少个字符
 class DetokenizeState(msgspec.Struct):
     """Store the status of incremental decoding."""
 
@@ -205,6 +218,15 @@ class DetokenizeState(msgspec.Struct):
         surr_ids = self.decode_ids[self.surr_offset : self.read_offset]
         return read_ids, surr_ids
 
+    # 【干什么】根据两次解码的结果，决定这次发出哪些文本，并推进位置。
+    # 【输入 / 输出】read_text = 上下文 + 新 token 的文本；surr_text = 仅上下文的文本。
+    # 【副作用】更新 surr_offset、read_offset、sent_offset。
+    #
+    # [例] 假设"你"由 3 个 token（a b c）拼成，byte_recovery 为 None：
+    #        收到 a → 新文本 "\ufffd"，不完整 → 发 ""，两个 offset 不动
+    #        收到 b → 重新解码 a b，仍不完整   → 发 ""，两个 offset 不动
+    #        收到 c → 解码 a b c 得到 "你"      → 发 "你"，两个 offset 前移
+    #      位置不动，下次就会带着这些 token 重新解码，直到凑成完整的字。
     def step(
         self,
         *,
@@ -215,6 +237,7 @@ class DetokenizeState(msgspec.Struct):
         byte_recovery: ByteLevelRecovery | None = None,
     ) -> str:
         """Advance by one row's decoded texts; return the text to send."""
+        # 两次解码相减，得到新增文本。
         new_text = read_text[len(surr_text) :]
         if finished_reason is None:
             # Streaming. Invariant: sent_offset >= decoded_text_len. The
@@ -222,6 +245,7 @@ class DetokenizeState(msgspec.Struct):
             # in a prior "�" recovery step; we skip it from this step's
             # emission so we don't double-send.
             pending = self.sent_offset - self.decoded_text_len
+            # 情况一：结尾是完整的字符，全部发出，位置前移。
             if new_text and not new_text.endswith("�"):
                 # Clean text: commit to decoded_text and advance offsets.
                 self.append_decoded_text(new_text)
@@ -229,6 +253,8 @@ class DetokenizeState(msgspec.Struct):
                 self.read_offset = len(self.decode_ids)
                 self.sent_offset = self.decoded_text_len
                 return new_text[pending:] if pending else new_text
+            # 情况二：结尾是半个字符，且分词器支持按字节拆开。只留下残缺的几个字节等下次，
+            #         前面完整的部分立即发出。
             elif byte_recovery is not None:
                 # Only a truncated suffix can change on the next row. Keep its
                 # equivalent byte IDs private to decoding, leaving the received
@@ -243,6 +269,8 @@ class DetokenizeState(msgspec.Struct):
                 self.surr_offset = self.read_offset = 0
                 return stable[pending:] if pending else stable
             else:
+                # 情况三：结尾是半个字符，又不能按字节拆。只发能确定不会再变的部分，
+                #         位置不动，下次重新解码。
                 # Incomplete UTF-8: emit the printable prefix only; do not
                 # commit (token offsets stay so the next iteration retries
                 # with more tokens).
@@ -250,6 +278,7 @@ class DetokenizeState(msgspec.Struct):
                 self.sent_offset = self.decoded_text_len + len(printable)
                 return printable[pending:] if pending else printable
 
+        # 请求结束：不再等了，把剩余文本全部发出，并去掉停止词。
         # Finished: materialize once, trim the matched stop, emit the tail.
         output_str = trim_matched_stop(
             self.get_decoded_text() + new_text,
