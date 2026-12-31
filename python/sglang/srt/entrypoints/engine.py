@@ -12,6 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+
+# ============================================================
+# 【这个文件管什么】引擎的入口。负责把各个进程启动起来，并对外提供 generate() 等接口。
+# 【在全局的位置】用户代码或 HTTP 服务 → Engine → TokenizerManager → Scheduler 进程
+# 【对照 nano-vllm】对应 LLM / LLMEngine。最大的不同：nano-vllm 的主进程自己跑调度循环；
+#   这里的主进程只管分词和收发消息，调度循环在子进程里。
+# 【建议阅读顺序】Engine._launch_subprocesses → Engine._launch_scheduler_processes
+#   → _wait_for_scheduler_ready
+# 【第一遍可跳过】Rust 服务、gRPC、权重缓存守护进程（weight cache daemon）、Ray 相关代码
+# ============================================================
 """
 The entry point of inference server. (SRT = SGLang Runtime)
 
@@ -192,6 +202,12 @@ def _server_args_for_logging(server_args: ServerArgs) -> Dict[str, Any]:
     return redact_server_args_secrets(server_args.resolved_dict())
 
 
+# 【一句话】"调度器进程已经启动"的凭据：里面是等待它们就绪、等待它们退出的函数。
+# 【谁创建，活多久】_launch_scheduler_processes 创建，Engine 一直持有到关闭。
+# 【关键字段】
+#   wait_for_ready              调用它才会真正等模型加载完
+#   scheduler_infos             就绪后，子进程汇报的信息（例如最大输入长度）
+#   all_child_pids              所有子进程号，关闭时用来清理
 @dataclasses.dataclass
 class SchedulerInitResult:
     """Result from launching schedulers."""
@@ -269,6 +285,16 @@ def init_tokenizer_manager(
     return tokenizer_manager, template_manager
 
 
+# 【一句话】整个推理引擎的门面。用户拿到的就是它。
+# 【谁创建，活多久】用户或 HTTP 服务创建，一个引擎一份，活到服务关闭。
+# [图] 默认情况（单机、不开 DP）下的进程：
+#
+#   main process            Engine + TokenizerManager (+ HTTP server)
+#     |-- scheduler         one per GPU (tp_rank x pp_rank)
+#     `-- detokenizer       one
+#
+# [对照 nano-vllm] nano-vllm 多卡时，rank 0 就在主进程里；这里主进程不占 GPU，
+#   每张卡都由一个子进程负责。
 class Engine(EngineScoreMixin, EngineBase):
     """
     The entry point to the inference engine.
@@ -910,6 +936,26 @@ class Engine(EngineScoreMixin, EngineBase):
                 p.kill()
                 p.join()
 
+    # 【干什么】给每张 GPU 启动一个 Scheduler 进程。只启动，不等模型加载完。
+    # 【何时被调用】_launch_subprocesses 里，端口分配好之后。
+    # 【输入 / 输出】返回 SchedulerInitResult（内含 wait_for_ready）和进程列表。
+    # 【副作用】创建子进程；子进程随即开始加载模型、占用显存。
+    #
+    # [图]
+    #   dp == 1 (default)                     dp > 1
+    #   main                                  main
+    #     |-- scheduler tp0 pp0                 `-- DataParallelController
+    #     |-- scheduler tp1 pp0                       |-- dp0: schedulers
+    #     `-- ...                                     `-- dp1: schedulers
+    #
+    # [例] 单机 pp_size=2, tp_size=2：一共 4 个进程
+    #        pp0 tp0 → GPU 0    pp0 tp1 → GPU 1
+    #        pp1 tp0 → GPU 2    pp1 tp1 → GPU 3
+    #
+    # [对照 nano-vllm] 相当于 LLMEngine.__init__ 里为 rank 1、2…… 启动 ModelRunner 进程
+    #   （nano-vllm 的 rank 0 留在主进程）。
+    #   区别：nano-vllm 的子进程只会跑模型，等 rank 0 发指令；
+    #   这里的每个子进程都是完整的调度器，自己决定这一步跑什么。
     @classmethod
     def _launch_scheduler_processes(
         cls,
@@ -927,9 +973,13 @@ class Engine(EngineScoreMixin, EngineBase):
             scheduler_procs is None for RayEngine (uses Ray actors instead).
         """
         scheduler_procs = []
+        # 第 1 段：判断由谁来启动调度器。
+        # 数据并行（DP）时有多份模型，要多一个控制器进程来分发请求。
         use_dp_controller = (
             get_parallel().num_dp_ranks > 1 or get_exec().moe.ep_join_mode == "scale"
         )
+        # [略过] 只有开启 DP attention 时才可能为 True：先把调度器进程启动起来，
+        #        再把它们交给 DP 控制器，省一些启动时间。
         prelaunch_dp_schedulers = (
             use_dp_controller
             and get_parallel().attn_dp_enabled
@@ -939,6 +989,7 @@ class Engine(EngineScoreMixin, EngineBase):
         prelaunched_schedulers = {}
         rust_listener_procs = []
 
+        # 第 2 段：普通情况走这里，由主进程直接启动所有调度器。
         if not use_dp_controller or prelaunch_dp_schedulers:
             # Launch tensor parallel scheduler processes
             memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -946,13 +997,18 @@ class Engine(EngineScoreMixin, EngineBase):
             )
             scheduler_pipe_readers = []
 
+            # 多机时，本机只负责一部分 rank，所以先算出本机要启动哪些。
             pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node = (
                 _calculate_rank_ranges(get_parallel().node_rank)
             )
 
             for pp_rank in pp_rank_range:
                 for tp_rank in tp_rank_range:
+                    # 每个子进程配一根管道：子进程加载完模型后，从 writer 端汇报"我好了"，
+                    # 主进程在 reader 端等。它只用于启动，之后收发请求走的是 ZMQ。
                     reader, writer = mp.Pipe(duplex=prelaunch_dp_schedulers)
+                    # [例] base_gpu_id=0, gpu_id_step=1, tp_size_per_node=2：
+                    #      pp_rank=1, tp_rank=0 → 0 + 1*2 + 0*1 = GPU 2
                     gpu_id = (
                         get_device().base_gpu_id
                         + ((pp_rank % pp_size_per_node) * tp_size_per_node)
@@ -974,6 +1030,7 @@ class Engine(EngineScoreMixin, EngineBase):
                                 None,
                                 writer,
                             )
+                        # 普通情况下 target 就是 scheduler.py 里的 run_scheduler_process。
                         proc = mp.Process(target=target, args=args)
                         with (
                             memory_saver_adapter.configure_subprocess(),
@@ -993,6 +1050,8 @@ class Engine(EngineScoreMixin, EngineBase):
                         scheduler_pipe_readers.append(reader)
 
         local_scheduler_procs = list(scheduler_procs)
+        # 第 3 段：[略过] DP > 1 时启动控制器，阶段 11 再看。
+        # 此时主进程只等控制器这一根管道，由控制器去等它手下的调度器。
         if use_dp_controller:
             # Launch the data parallel controller
             reader, writer = mp.Pipe(duplex=False)
@@ -1017,6 +1076,9 @@ class Engine(EngineScoreMixin, EngineBase):
         all_child_pids = [proc.pid for proc in scheduler_procs]
         scheduler_infos = []
 
+        # 第 4 段：准备好"等待"用的函数，交给调用者择机执行。
+        # [坑] 这里只是定义，没有执行。调用者会先去启动 detokenizer、初始化分词器，
+        #      最后才来等。加载模型最慢，这样其他准备工作就和它同时进行了。
         def wait_for_ready():
             infos = _wait_for_scheduler_ready(scheduler_pipe_readers, scheduler_procs)
             if any("kv_event_sources" in info for info in infos):
@@ -1038,6 +1100,7 @@ class Engine(EngineScoreMixin, EngineBase):
                     if SCHEDULER_PIDS_ARG in info:
                         all_child_pids.extend(info[SCHEDULER_PIDS_ARG])
 
+        # 等所有调度器退出。例如多机部署时，非 0 号机器没有 HTTP 服务，就靠它守着子进程。
         def block_until_scheduler_exits():
             watchdog = None
             if prelaunch_dp_schedulers and get_parallel().node_rank > 0:
@@ -1099,6 +1162,8 @@ class Engine(EngineScoreMixin, EngineBase):
         )
         signal.signal(signal.SIGQUIT, grace.handle_sigquit)
 
+    # 【干什么】启动反分词进程。默认只有 1 个，直接监听 detokenizer_ipc_name。
+    # [略过] detokenizer_worker_num > 1 时启动多个，前面再放一个路由进程转发。
     @classmethod
     def _launch_detokenizer_subprocesses(
         cls,
@@ -1197,6 +1262,28 @@ class Engine(EngineScoreMixin, EngineBase):
             "the schedulers."
         )
 
+    # 【干什么】整个引擎的启动总流程：定配置 → 分端口 → 启动各进程 → 等它们就绪。
+    # 【何时被调用】Engine.__init__，或 HTTP 服务启动时。
+    # 【副作用】发布本进程的全局配置；创建所有子进程。
+    #
+    # [图] 默认情况（单机、Python 服务）：
+    #
+    #   resolve config --> publish --> PortArgs.init_new
+    #                                        |
+    #                  +---------------------+
+    #                  v
+    #        start schedulers  ......... loading model .........+
+    #                  |                                        |
+    #        start detokenizer                                  |
+    #                  |                                        |
+    #        create TokenizerManager (in this process)          |
+    #                  |                                        |
+    #        wait_for_ready()  <------------- "ready" ----------+
+    #                  |
+    #        start watchdog --> return
+    #
+    # [对照 nano-vllm] 相当于 LLMEngine.__init__。
+    #   区别：多了分词、反分词两个角色，各角色之间靠 ZMQ 通信，所以要先分好地址。
     @classmethod
     def _launch_subprocesses(
         cls,
@@ -1220,6 +1307,9 @@ class Engine(EngineScoreMixin, EngineBase):
         """
         startup_tic = time.perf_counter()
 
+        # 第 1 段：把配置定下来。
+        # server_args 里是用户的原始输入，很多项是 None；resolve_once 会按显卡、模型等
+        # 情况补上默认值。
         # Configure global environment
         configure_logger(server_args)
         server_args.resolve_once()
@@ -1240,12 +1330,15 @@ class Engine(EngineScoreMixin, EngineBase):
         # publication; plugins may register parsers used by either path.
         resolve_auto_parsers(server_args)
 
+        # [状态] publish 之后，本进程里都能用 get_schedule()、get_parallel() 等读配置。
+        #        子进程有自己的内存，看不到这里的结果，所以启动后要各自再 publish 一次。
         # This publish replaces whatever was published before it, so the
         # rollback below restores that rather than clearing the process: a
         # caller that catches the launch error still has the context it had.
         context_before_publish = snapshot_context()
         publish(server_args, role="tokenizer")
 
+        # 第 2 段：分配通信地址。
         # Nothing below has spawned yet, so a failure here leaves a record the
         # caller can hand back -- but only once the publication goes with it:
         # the validation stage writes through late resolution, which refuses a
@@ -1254,9 +1347,13 @@ class Engine(EngineScoreMixin, EngineBase):
             _check_rust_server_warmups()
             # Allocate ports for inter-process communications
             if port_args is None:
+                # 给每条通信链路起一个地址。默认是本机的 ipc:// 文件，不占网络端口；
+                # 开启 DP attention 时才用 TCP。
+                # 这些地址随参数传给子进程，大家才知道该往哪里连。
                 port_args = PortArgs.init_new(server_args)
             logger.info(f"server_args={_server_args_for_logging(server_args)}")
 
+            # [略过] 从别的实例直接拉取权重时才用。
             # Start the engine info bootstrap server if per-rank info is needed.
             engine_info_bootstrap_server = None
             if (
@@ -1274,6 +1371,7 @@ class Engine(EngineScoreMixin, EngineBase):
                     host=get_serving().host, port=bootstrap_port
                 )
 
+            # [略过] 权重缓存守护进程，默认不开。
             # Launch daemons (daemon mode only). The handles travel back to the
             # Engine that spawned them; shutdown() reaps from there.
             weight_cache_daemon_procs: List = []
@@ -1285,6 +1383,7 @@ class Engine(EngineScoreMixin, EngineBase):
             restore_context(context_before_publish)
             raise
 
+        # 第 3 段：启动调度器。这一步很快返回，模型在子进程里慢慢加载。
         # Launch scheduler processes
         # Passed only when there is one: this hook is an override point, and a
         # subclass written against the three-argument signature must keep working.
@@ -1298,12 +1397,14 @@ class Engine(EngineScoreMixin, EngineBase):
             engine_info_bootstrap_server
         )
 
+        # [略过] 弹性专家并行的备份功能。
         if (
             get_exec().moe.enable_elastic_expert_backup
             and get_exec().moe.elastic_ep_backend is not None
         ):
             run_expert_backup_manager(server_args, port_args)
 
+        # [略过] 多机部署时，非 0 号机器走这里：只跑调度器，不跑分词和 HTTP 服务。
         if get_parallel().node_rank >= 1:
             # Non-zero-rank nodes do not run tokenizer processes.
             scheduler_init_result.wait_for_ready()
@@ -1368,6 +1469,7 @@ class Engine(EngineScoreMixin, EngineBase):
                 weight_cache_daemon_procs,
             )
 
+        # [略过] 用 Rust 实现的服务入口，默认不开，直接往下看。
         # The embedded Rust server (started inside the rank-0 scheduler) owns
         # the API server, tokenization, and detokenization. In that mode we do
         # not start the Python detokenizer subprocess(es) or tokenizer manager.
@@ -1402,6 +1504,7 @@ class Engine(EngineScoreMixin, EngineBase):
                 None,
             )
 
+        # 第 4 段：趁模型还在加载，启动反分词进程。
         # Launch detokenizer process(es) — optionally fronted by a router when
         # detokenizer_worker_num > 1.
         detoken_procs, detoken_names = cls._launch_detokenizer_subprocesses(
@@ -1412,6 +1515,8 @@ class Engine(EngineScoreMixin, EngineBase):
         for p in detoken_procs:
             scheduler_init_result.all_child_pids.append(p.pid)
 
+        # 第 5 段：TokenizerManager 不是新进程，它就在当前进程里。
+        # [略过] tokenizer_worker_num > 1 时有多个分词进程，这里只放一个路由器。
         # Init tokenizer manager first, as the bootstrap server is initialized here
         if get_serving().tokenizer_worker_num == 1:
             tokenizer_manager, template_manager = init_tokenizer_manager_func(
@@ -1422,6 +1527,7 @@ class Engine(EngineScoreMixin, EngineBase):
             tokenizer_manager = MultiTokenizerRouter(server_args, port_args)
             template_manager = None
 
+        # 第 6 段：真正等模型加载完。任何一个调度器启动失败，这里都会抛异常。
         startup_complete = False
         try:
             # Wait for the model to finish loading
@@ -1431,11 +1537,15 @@ class Engine(EngineScoreMixin, EngineBase):
                 tokenizer_manager.set_startup_time, scheduler_init_result, startup_tic
             )
 
+            # 最大输入长度要等 KV 池建好才知道，所以由调度器汇报回来。
+            # 主进程只在多模态等少数路径用它；普通文本请求是否过长，由调度器用它来检查。
             # Get back some info from scheduler to tokenizer_manager
             tokenizer_manager.max_req_input_len = scheduler_init_result.scheduler_infos[
                 0
             ]["max_req_input_len"]
 
+            # 第 7 段：启动看门狗，盯着各个子进程。
+            # 没有它，子进程崩溃后主进程会一直傻等结果。
             # Set up subprocess liveness watchdog to detect crashes
             # Note: RayEngine returns scheduler_procs=None as it uses Ray actors instead of mp.Process
             processes = list(scheduler_procs or [])
@@ -2074,6 +2184,10 @@ def _scheduler_died_error(rank: int, proc) -> RuntimeError:
     )
 
 
+# 【干什么】逐根管道等待子进程汇报 "ready"，返回各进程的初始化信息。
+# 【何时被调用】wait_for_ready() 里。
+# [坑] 不能直接 recv() 死等。子进程若被系统杀掉（例如内存不足），它来不及发消息。
+#      所以每 5 秒醒一次，看看进程是否还活着。
 def _wait_for_scheduler_ready(
     scheduler_pipe_readers: List,
     scheduler_procs: List,
@@ -2106,6 +2220,11 @@ def _wait_for_scheduler_ready(
     return scheduler_infos
 
 
+# 【干什么】算出这台机器该启动哪些 pp_rank 和 tp_rank。
+# [例] tp_size=8, pp_size=1，两台机器：
+#        node_rank=0 → tp_rank 0..3    node_rank=1 → tp_rank 4..7
+#      tp_size=4, pp_size=2，两台机器：
+#        node_rank=0 → pp_rank 0       node_rank=1 → pp_rank 1（各自 tp_rank 0..3）
 def _calculate_rank_ranges(node_rank: int) -> Tuple[range, range, int, int]:
     """Calculate pp_rank_range and tp_rank_range for a given node.
 
