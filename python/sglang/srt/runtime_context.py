@@ -517,14 +517,22 @@ def draft_attn_tp_size() -> int:
     return getattr(get_parallel(), f"{draft_attn_parallel_group()}_size")
 
 
+# 【干什么】判断本进程是不是带头的 rank：由它负责和其他进程收发消息。
 def is_scheduler_io_rank() -> bool:
     """Whether this scheduler rank receives requests from the tokenizer and
     sends outputs to the detokenizer: pipeline, attention-TP and attention-CP
     rank 0, one per attention-DP group."""
+    # 读取本进程的并行位置。
     parallel = get_parallel()
+    # 三个条件必须同时满足：
     return (
+        # 第一段流水线，
         parallel.pp_rank == 0
+        # 组内张量并行编号为 0，
         and parallel.attn_tp_rank == 0
+        # 组内上下文并行编号为 0。
+        # [例] tp_size=4，不开 DP → 只有 rank 0 是 True；
+        #      tp_size=4, dp_size=2 → rank 0 和 rank 2 都是 True
         and parallel.attn_cp_rank == 0
     )
 
@@ -1346,7 +1354,9 @@ def get_exec() -> _ConfigBag:
     return _CONTEXT.config_bag("exec")
 
 
+# 【干什么】读取与调度有关的配置，例如 get_schedule().max_running_requests。
 def get_schedule() -> _ConfigBag:
+    # 从全局配置里取出 schedule 这一组。
     return _CONTEXT.config_bag("schedule")
 
 
@@ -1535,10 +1545,14 @@ def _dump_recorded_namespace_reads() -> None:
 #   区别：nano-vllm 把 config 对象一层层传下去；这里放成进程内的全局配置，随处可读。
 # [坑] 想知道参数的真实值，要看 get_xxx()，不要看 get_server_args()，后者是用户原始输入。
 def publish(
+    # 启动参数。
     server_args,
     *,
+    # 本进程的角色：tokenizer、scheduler 或 detokenizer 等。
     role: str,
+    # 目前没有使用。
     hf_config: Any = None,
+    # 本进程的编号和 GPU。只有调度器进程才需要传。
     ranks: SpawnRanks | None = None,
 ) -> RuntimeContext:
     """Install process-wide config for this OS process.
@@ -1560,6 +1574,7 @@ def publish(
     (bags re-projected, provenance reset, role overwritten), which is what
     lets one process rebuild an engine after shutting the previous one down.
     """
+    # 真正的工作在 _configure_context。_CONTEXT 是本进程唯一的全局配置对象。
     return _configure_context(_CONTEXT, server_args, role=role, ranks=ranks)
 
 
@@ -1588,18 +1603,27 @@ def use_context(context: RuntimeContext):
         _CONTEXT, _PARALLEL = previous_context, previous_parallel
 
 
+# 【干什么】publish 的主体：保存参数 → 记录角色 → 算出本进程在各个并行组里的编号。
+# 【何时被调用】publish 里；另外 create_context 也会用它。
 def _configure_context(
+    # 要写入的配置对象、启动参数、角色、编号。
     context, server_args, *, role: str, ranks: SpawnRanks | None = None
 ) -> RuntimeContext:
+    # [略过] 严格模式下，角色必须事先登记过。默认模式不检查。
     if _ROLE_NS_MODE == "enforce" and role not in ROLE_NAMESPACE_SETS:
+        # 没登记过就报错。
         # Fail closed at publish time, not at the first stray read.
         raise ValueError(
             f"publish role {role!r} has no ROLE_NAMESPACE_SETS entry; declare "
             "its namespace set (None for the full tree)."
         )
+    # 补全参数。之前执行过就直接跳过。
     server_args.resolve_once()
+    # 取出"上次发布后又临时改过哪些配置"，这次发布会让它们失效。
     discarded = context.overrides_log()
+    # 保存参数，并按类别整理成一组组配置，供 get_schedule() 等读取。
     context.set_server_args(server_args)
+    # 确实有被丢掉的修改，
     if discarded:
         logger.warning(
             "publish(role=%s) re-projected the config bags and dropped %d "
@@ -1610,42 +1634,70 @@ def _configure_context(
                 f"{source}({', '.join(sorted(fields))})" for source, fields in discarded
             ),
         )
+    # 记下角色。
     context._publish_role = role
+    # [略过] 没有开启解码上下文并行，
     # Disabled DCP has rank zero even in processes without a rank bundle.
     if not context.parallel.dcp_enabled:
+        # 编号固定为 0。
         context.parallel.override_permanently(attn_dcp_rank=0)
+    # 记下本进程用哪张 GPU，没有给编号时是 None。
     # The device is assigned by the launcher; it is not a config field.
     context.config_bag("device")._set(
+        # 写入的名字和值。
         "gpu_id", ranks.gpu_id if ranks is not None else None
     )
+    # 只有调度器这类进程才会传 ranks。
     if ranks is not None:
+        # 取出并行配置。
         parallel = context.parallel
+        # 由一个全局编号，推算出在各个并行组里的编号。
         placement = derive_spawn_ranks(
+            # 全局编号。
             world_rank=ranks.world_rank,
+            # 以下是各个并行组的大小。张量并行：
             tp_size=parallel.tp_size,
+            # [略过] 弹性扩容时的编号偏移：
             ep_join_rank_offset=parallel.ep_join_rank_offset,
+            # [略过] 注意力层的上下文并行：
             attn_cp_size=parallel.attn_cp_size,
+            # 注意力层的张量并行：
             attn_tp_size=parallel.attn_tp_size,
+            # [略过] MoE 层的数据并行：
             moe_dp_size=parallel.moe_dp_size,
+            # [略过] MoE 层的专家并行。
             moe_ep_size=parallel.moe_ep_size,
         )
+        # [略过] 特殊情况：上下文并行的组更大时，
         # MoE-DP aliases the attention-CP group when CP is wider.
         if parallel.moe_dp_size < parallel.attn_cp_size:
+            # 两者使用相同的编号。
             placement["moe_dp_rank"] = placement["attn_cp_rank"]
+        # 第几份 DP 副本，没有 DP 控制器时是 None。
         # `None` means no data-parallel controller.
         placement["dp_rank"] = ranks.dp_rank
+        # 启动时的全局编号。
         placement["launch_world_rank"] = ranks.world_rank
+        # 再算出注意力层的编号，is_scheduler_io_rank 会用到。
         placement.update(_attention_ranks(parallel, placement["tp_rank"]))
+        # [略过] 开启了解码上下文并行，
         # DCP groups are contiguous slices of a TP group.
         if parallel.dcp_enabled:
+            # 按顺序分组，取余数就是组内编号。
             placement["dcp_rank"] = placement["tp_rank"] % parallel.dcp_size
+        # 没有开启时是 0。
         placement["attn_dcp_rank"] = placement.get("dcp_rank", 0)
+        # 把算好的编号写进配置，之后任何地方都能读到。
         parallel.override_permanently(**placement)
+        # 检查这些编号是否互相矛盾。
         _validate_parallel(parallel, "publish")
+    # [略过] 调试模式：记录每种角色读了哪些配置。
     if _ROLE_NS_MODE == "record":
+        # 先记一条空记录。
         # The '-' marker distinguishes a zero-read role from a process where
         # recording never ran (signal teardown skips atexit).
         _record_namespace_read(role, "-")
+        # 在标准错误里打印提示。
         print(
             f"[role-namespaces] pid={os.getpid()} role={role} recording; note: "
             "reads inside torch.compile-traced code are not observed — audit "
@@ -1653,6 +1705,7 @@ def _configure_context(
             file=sys.stderr,
             flush=True,
         )
+    # 返回配置对象。
     return context
 
 

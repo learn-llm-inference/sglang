@@ -212,61 +212,92 @@ def _server_args_for_logging(server_args: ServerArgs) -> Dict[str, Any]:
 class SchedulerInitResult:
     """Result from launching schedulers."""
 
+    # 各调度器就绪后汇报的信息，每个调度器一个字典。
     scheduler_infos: List[Dict[str, Any]]
+    # 所有子进程的进程号。
     all_child_pids: List[int] = dataclasses.field(default_factory=list)
+    # 调用它才会真正等待模型加载完。默认是什么也不做的空函数。
     wait_for_ready: Callable[[], None] = lambda: None
+    # 调用它会一直等到调度器进程退出。
     block_until_scheduler_exits: Callable[[], None] = lambda: None
+    # [略过] 给"从别的实例拉权重"功能用的小服务。
     engine_info_bootstrap_server: Optional[Any] = None
+    # [略过] 仅 Rust 服务模式：PD 分离用的 KV 引导服务。
     # Rust-server mode only: a KV bootstrap server the Rust server cannot serve.
     kv_bootstrap_server: Optional[Any] = None
+    # [略过] 可选的 gRPC 服务。
     grpc_server: Optional[Any] = None
+    # 本进程直接启动的调度器进程（不含 DP 控制器）。
     # Rust-server mode only, for the SIGTERM drain (see
     # `sglang.srt.rust_server.shutdown`): the scheduler processes this process
     # started (not a data parallel controller), and those hosting a Rust
     # listener.
     scheduler_procs: List[Any] = dataclasses.field(default_factory=list)
+    # [略过] 其中带有 Rust 监听端口的那些进程。
     rust_listener_procs: List[Any] = dataclasses.field(default_factory=list)
 
+    # 关闭 gRPC 服务。
     def stop_grpc_server(self) -> None:
+        # 没启动过就不用关。
         if self.grpc_server is not None:
+            # 通知它停止。
             self.grpc_server.shutdown()
+            # 清空引用，这样重复调用也不会出错。
             self.grpc_server = None
 
 
+# 【干什么】在当前进程里创建 TokenizerManager 和聊天模板管理器。
+# [坑] 英文注释写的是 "Launch tokenizer process"，其实没有新进程，只是创建对象。
 def init_tokenizer_manager(
     server_args: ServerArgs,
     port_args: PortArgs,
     TokenizerManagerClass: Optional[TokenizerManager] = None,
 ) -> Tuple[TokenizerManager, TemplateManager]:
+    # 允许传入自定义的类；没传就用默认的 TokenizerManager。
     # Launch tokenizer process
     TokenizerManagerClass = TokenizerManagerClass or TokenizerManager
+    # 创建对象：加载分词器、建立 ZMQ 连接，都在它的 __init__ 里完成。
     tokenizer_manager = TokenizerManagerClass(server_args, port_args)
 
+    # 模板管理器：负责把聊天消息拼成模型要求的 prompt 格式。
     # Initialize templates
     template_manager = TemplateManager()
+    # 加载模板。用户指定了就用用户的，否则从模型目录里找。
     template_manager.initialize_templates(
+        # 模板通常存在分词器的配置里，所以要把它传进去。
         tokenizer_manager=tokenizer_manager,
+        # 模型路径，有些模板要按模型名来识别。
         model_path=get_model().model_path,
+        # 用户用 --chat-template 指定的聊天模板。
         chat_template=get_serving().chat_template,
+        # 用户指定的补全模板（例如代码补全）。
         completion_template=get_serving().completion_template,
     )
 
+    # 依次处理两个解析器：思考内容解析器、工具调用解析器。
+    # 每一项是：（配置名，从模板猜出来的解析器，日志里显示的名字）。
     # Resolve any remaining auto parsers using template manager's detection results
     for attr, suggested, label in (
+        # 思考内容解析器：把模型的思考过程和正式回答分开。
         (
             "reasoning_parser",
             template_manager.suggested_reasoning_parser,
             "reasoning parser",
         ),
+        # 工具调用解析器：从输出中提取函数调用。
         (
             "tool_call_parser",
             template_manager.suggested_tool_call_parser,
             "tool-call parser",
         ),
     ):
+        # 用户没写 auto，说明已经明确指定（或不用），不需要猜。
         if tokenizer_manager.config_value(attr) != "auto":
+            # 已经是明确的值，跳过这一项。
             continue
+        # 猜出来了：把配置从 auto 改成猜到的值。
         if suggested is not None:
+            # 第一个参数是修改来源，记录下来方便以后排查。
             tokenizer_manager.record_config_updates(
                 "template-detection", **{attr: suggested}
             )
@@ -278,10 +309,12 @@ def init_tokenizer_manager(
                 f"--{attr.replace('_', '-')}=auto specified but could not detect "
                 f"{label} from chat template. Disabling {label}."
             )
+            # 没猜出来：改成 None，也就是关闭这个功能。
             tokenizer_manager.record_config_updates(
                 "template-detection", **{attr: None}
             )
 
+    # 两个对象一起返回给启动流程。
     return tokenizer_manager, template_manager
 
 
@@ -325,57 +358,78 @@ class Engine(EngineScoreMixin, EngineBase):
     tokenizer_router: Optional[MultiTokenizerRouter] = None
     _multi_tokenizer_shm = None
 
+    # 【干什么】创建引擎：整理参数 → 启动各进程 → 建立控制命令的连接。
+    # 【何时被调用】用户写 sgl.Engine(model_path=...) 时。
     def __init__(self, **kwargs):
         """
         The arguments of this function is the same as `sglang/srt/server_args.py::ServerArgs`.
         Please refer to `ServerArgs` for the documentation.
         """
 
+        # 加载插件。必须最先做，因为插件可能要修改参数的处理方式。
         # Ensure plugins are loaded before ServerArgs construction,
         # so hooks on ServerArgs.__post_init__ fire correctly.
         load_plugins()
 
+        # 两种用法：直接传一个现成的 server_args，或者传一堆关键字参数。
         # Parse server_args
         if "server_args" in kwargs:
+            # 用法一：直接拿来用。
             # Directly load server_args
             server_args = kwargs["server_args"]
         else:
+            # 用法二：先处理日志级别。用户没设就只打印错误，避免干扰自己的程序。
             # Construct server_args from kwargs
             if "log_level" not in kwargs:
+                # 补上默认的日志级别。
                 # Do not print logs by default
                 kwargs["log_level"] = "error"
+            # 检查有没有已经废弃的参数，有就报错并告诉用户该换成什么。
             reject_removed_kwargs(self.server_args_class, kwargs)
+            # 用关键字参数构造 ServerArgs。
             server_args = self.server_args_class(**kwargs)
+            # 记下"用户是怎么启动的"，出问题时方便复现。
+            # 用 msgspec 的底层方法写入，是为了绕过 ServerArgs 自己的赋值检查。
             # There was no command line, so the call is what the operator
             # asked for. `log_level` is filled in above when absent, so it
             # shows here even when the caller did not pass it.
             msgspec.Struct.__setattr__(
                 server_args,
+                # 要写入的属性名。
                 "_launch_command",
+                # 拼成 "Engine(model_path=..., ...)" 这样的字符串。
                 "Engine("
                 + ", ".join(
+                    # 逐个参数拼接，密钥之类的敏感内容会先被抹掉。
                     f"{k}={v!r}" for k, v in redact_server_args_secrets(kwargs).items()
                 )
                 + ")",
             )
+        # 保存参数，之后启动进程时要用。
         self.server_args = server_args
         logger.info(f"server_args={_server_args_for_logging(server_args)}")
 
+        # [略过] Rust 服务只能配合 HTTP 服务使用，离线 Engine 不支持，直接报错。
         # Rust Server is not supported with the offline Engine API
         if envs.SGLANG_RUST_SERVER.get():
+            # 提示用户取消这个环境变量。
             raise ValueError(
                 "SGLANG_RUST_SERVER is not supported with the offline Engine "
                 "API; it only replaces the HTTP server path (`sglang serve`). "
                 "Unset SGLANG_RUST_SERVER to use sgl.Engine."
             )
 
+        # 先放一个空值。万一启动中途失败，退出时的清理函数访问它也不会报错。
         # Pre-initialize tokenizer_manager so the atexit handler in
         # shutdown() won't hit AttributeError.
         self.tokenizer_manager = None
 
+        # 登记退出时的清理函数：用户的程序结束时，自动关掉所有子进程。
         # Shutdown the subprocesses automatically when the program exits
         atexit.register(self.shutdown)
 
+        # 启动所有进程，这是最核心的一步。返回值依次是：
+        # 分词管理器、模板管理器、通信地址、调度器启动结果、看门狗、权重缓存进程。
         # Launch subprocesses
         (
             tokenizer_manager,
@@ -385,65 +439,103 @@ class Engine(EngineScoreMixin, EngineBase):
             subprocess_watchdog,
             weight_cache_daemon_procs,
         ) = self._launch_subprocesses(
+            # 整理好的参数。
             server_args=server_args,
+            # 下面几个函数都可以被子类替换，方便扩展：怎样创建分词管理器。
             init_tokenizer_manager_func=self.init_tokenizer_manager_func,
+            # 调度器子进程要执行的函数。
             run_scheduler_process_func=self.run_scheduler_process_func,
+            # 反分词子进程要执行的函数。
             run_detokenizer_process_func=self.run_detokenizer_process_func,
+            # [略过] 只有 Ray 部署才用。
             placement_group=self._placement_group,
         )
+        # 保存启动结果，以后 generate() 时使用。
         self.tokenizer_manager = tokenizer_manager
+        # 保存模板管理器。
         self.template_manager = template_manager
+        # 保存调度器的启动结果，关闭引擎时要用里面的进程号。
         self._scheduler_init_result = scheduler_init_result
+        # [略过] 权重缓存进程，默认是空列表。
         # Engine-spawned weight cache daemons owned by *this* instance (empty
         # unless --weight-cache-mode daemon), so shutdown() reaps exactly what
         # this Engine spawned.
         self._weight_cache_daemon_procs = weight_cache_daemon_procs
+        # 多机部署时，非 0 号机器没有分词管理器，这里就是 None。
         if tokenizer_manager is not None:
+            # 把看门狗交给它，收到退出信号时由它负责停掉看门狗。
             tokenizer_manager._subprocess_watchdog = subprocess_watchdog
+        # 保存通信地址。
         self.port_args = port_args
 
+        # [略过] 多个分词进程的情况，默认不走这里。
         if isinstance(tokenizer_manager, MultiTokenizerRouter):
+            # 此时拿到的只是一个转发器，自己不能处理请求。
             # --tokenizer-worker-num > 1: the router only bridges tokenizer workers to
             # the scheduler and has no generate_request. Publish the launch data the
             # workers need (same shared-memory contract as `sglang serve`) and give
             # this process its own worker so Engine.generate() keeps working here;
             # more processes join with Engine.attach_tokenizer_worker().
             self.tokenizer_router = tokenizer_manager
+            # 准备其他分词进程需要的信息。
             scheduler_info = {
+                # 取第一个调度器汇报的信息作为基础。
                 **scheduler_init_result.scheduler_infos[0],
+                # 再加上启动耗时。
                 "startup_time": tokenizer_manager.startup_time,
             }
+            # 写进共享内存，其他分词进程启动后从那里读。
             self._multi_tokenizer_shm = write_data_for_multi_tokenizer(
+                # 要共享的三样东西：地址、参数、调度器信息。
                 port_args, server_args, scheduler_info
             )
+            # 在本进程里再创建一个真正能干活的分词管理器。
             self.tokenizer_manager, self.template_manager = self._init_tokenizer_worker(
                 server_args, port_args, scheduler_info
             )
+            # 同样把看门狗交给它。
             self.tokenizer_manager._subprocess_watchdog = subprocess_watchdog
 
+        # 创建 ZMQ 上下文，参数 2 是后台 IO 线程数。
         # Initialize ZMQ sockets
         context = zmq.Context(2)
+        # 只有 0 号机器需要发控制命令。
         if get_parallel().node_rank == 0:
+            # 建立控制命令的连接，对端是调度器的 recv_from_rpc。
+            # 与普通请求分开走。True 表示由这一端绑定地址。
             self.send_to_rpc = get_zmq_socket(
                 context, zmq.DEALER, self.port_args.rpc_ipc_name, True
             )
         else:
+            # 其他机器不发命令。
             self.send_to_rpc = None
 
+        # [略过] 链路追踪，默认不开。
         # Enable tracing
         if get_observability().enable_trace:
+            # 初始化追踪组件。
             process_tracing_init(
+                # 追踪数据发到哪里。
                 get_observability().otlp_traces_endpoint,
+                # 服务名，用来在追踪系统里区分。
                 get_observability().otlp_service_name,
+                # 要追踪哪些模块。
                 trace_modules=get_observability().trace_modules,
             )
+            # 给当前线程起个名字，显示在追踪图里。
             thread_label = "Tokenizer"
+            # PD 分离的 prefill 端，换个名字便于区分。
             if get_disagg().disaggregation_mode == "prefill":
+                # 标明是 prefill 端。
                 thread_label = "Prefill Tokenizer"
+            # PD 分离的 decode 端。
             elif get_disagg().disaggregation_mode == "decode":
+                # 标明是 decode 端。
                 thread_label = "Decode Tokenizer"
+            # 登记这个名字。
             trace_set_thread_info(thread_label)
 
+        # 准备好事件循环。generate() 是普通函数，要靠它去运行异步的请求处理。
         self.loop = self._ensure_event_loop()
 
     def get_all_child_pids(self) -> List[int]:
@@ -959,10 +1051,14 @@ class Engine(EngineScoreMixin, EngineBase):
     @classmethod
     def _launch_scheduler_processes(
         cls,
+        # 启动参数，要原样传给每个子进程。
         server_args: ServerArgs,
+        # 各条通信链路的地址，也要传给每个子进程。
         port_args: PortArgs,
+        # 子进程要执行的函数，默认是 run_scheduler_process。
         run_scheduler_process_func: Callable,
         *,
+        # [略过] 只有 Ray 部署才用。
         placement_group=None,
     ) -> Tuple[SchedulerInitResult, Optional[List]]:
         """Launch scheduler processes using multiprocessing.
@@ -972,37 +1068,51 @@ class Engine(EngineScoreMixin, EngineBase):
             Tuple of (SchedulerInitResult, scheduler_procs).
             scheduler_procs is None for RayEngine (uses Ray actors instead).
         """
+        # 收集所有启动的进程。
         scheduler_procs = []
         # 第 1 段：判断由谁来启动调度器。
         # 数据并行（DP）时有多份模型，要多一个控制器进程来分发请求。
         use_dp_controller = (
+            # 多份 DP 副本，或正在做弹性扩容，就需要控制器。
             get_parallel().num_dp_ranks > 1 or get_exec().moe.ep_join_mode == "scale"
         )
         # [略过] 只有开启 DP attention 时才可能为 True：先把调度器进程启动起来，
         #        再把它们交给 DP 控制器，省一些启动时间。
         prelaunch_dp_schedulers = (
+            # 四个条件要同时满足：首先得用控制器，
             use_dp_controller
+            # 开启了 DP attention，
             and get_parallel().attn_dp_enabled
+            # 没有开启弹性专家并行，
             and get_exec().moe.elastic_ep_backend is None
+            # 本实例也不是中途加入集群的。
             and not get_exec().moe.is_ep_joiner
         )
+        # 提前启动的调度器：(pp_rank, tp_rank) → (进程号, 管道)。
         prelaunched_schedulers = {}
+        # [略过] 带 Rust 监听端口的进程。
         rust_listener_procs = []
 
         # 第 2 段：普通情况走这里，由主进程直接启动所有调度器。
         if not use_dp_controller or prelaunch_dp_schedulers:
+            # [略过] 显存节省适配器：允许运行中临时释放显存。没开启时它什么也不做。
             # Launch tensor parallel scheduler processes
             memory_saver_adapter = TorchMemorySaverAdapter.create(
+                # 由配置决定是否启用。
                 enable=get_exec().features.enable_memory_saver
             )
+            # 收集每根管道的读端，之后逐根等"就绪"消息。
             scheduler_pipe_readers = []
 
             # 多机时，本机只负责一部分 rank，所以先算出本机要启动哪些。
             pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node = (
+                # 参数是本机编号，单机时是 0。
                 _calculate_rank_ranges(get_parallel().node_rank)
             )
 
+            # 外层：本机负责的每一段流水线。不开 PP 时只循环一次。
             for pp_rank in pp_rank_range:
+                # 内层：这一段里的每张卡。
                 for tp_rank in tp_rank_range:
                     # 每个子进程配一根管道：子进程加载完模型后，从 writer 端汇报"我好了"，
                     # 主进程在 reader 端等。它只用于启动，之后收发请求走的是 ZMQ。
@@ -1010,122 +1120,202 @@ class Engine(EngineScoreMixin, EngineBase):
                     # [例] base_gpu_id=0, gpu_id_step=1, tp_size_per_node=2：
                     #      pp_rank=1, tp_rank=0 → 0 + 1*2 + 0*1 = GPU 2
                     gpu_id = (
+                        # 起始编号，用户可用 --base-gpu-id 指定。
                         get_device().base_gpu_id
+                        # 跳过前面各段流水线占用的卡。
                         + ((pp_rank % pp_size_per_node) * tp_size_per_node)
+                        # 再加上在本段里的位置。gpu_id_step 允许隔几张卡用一张。
                         + (tp_rank % tp_size_per_node) * get_device().gpu_id_step
                     )
 
+                    # 只有开启 SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS（每个子进程只能看见
+                    # 一张卡）时，
+                    # 才会重新计算编号；默认情况下 gpu_id 不变。
                     with maybe_reindex_device_id(gpu_id) as gpu_id:
+                        # [略过] 提前启动：先只给一根管道，
+                        #        真正的参数稍后由控制器通过管道送来。
                         if prelaunch_dp_schedulers:
+                            # 子进程的入口，它会先等着收参数。
                             target = run_scheduler_process_with_init_pipe
+                            # 只传要执行的函数和管道。
                             args = (run_scheduler_process_func, writer)
                         else:
+                            # 普通情况：子进程直接执行调度器入口函数。
                             target = run_scheduler_process_func
+                            # 按 run_scheduler_process 的参数顺序排好。
                             args = (
+                                # 启动参数。
                                 server_args,
+                                # 通信地址。
                                 port_args,
+                                # 用哪张 GPU。
                                 gpu_id,
+                                # 张量并行里的编号。
                                 tp_rank,
+                                # 流水线并行里的编号。
                                 pp_rank,
+                                # dp_rank：没有 DP 控制器，所以是 None。
                                 None,
+                                # 管道写端，子进程用它汇报"我好了"。
                                 writer,
                             )
                         # 普通情况下 target 就是 scheduler.py 里的 run_scheduler_process。
+                        # 创建进程对象，此时还没有启动。
                         proc = mp.Process(target=target, args=args)
+                        # 启动前临时设置好环境，子进程会继承；
+                        # 离开 with 后主进程恢复原样。
                         with (
+                            # [略过] 显存节省功能需要的环境变量。
                             memory_saver_adapter.configure_subprocess(),
+                            # 把子进程绑到离这张 GPU 最近的 CPU 和内存上，
+                            # 减少数据搬运耗时。
                             numa_utils.configure_subprocess(server_args, gpu_id),
                         ):
+                            # 真正启动子进程。立刻返回，不等它加载模型。
                             proc.start()
 
+                    # 记下这个进程，看门狗和清理时要用。
                     scheduler_procs.append(proc)
+                    # [略过] 判断该进程是否带 Rust 监听端口。
                     if envs.SGLANG_RUST_SERVER.get() and _rank_hosts_rust_listener(
                         pp_rank, tp_rank
                     ):
+                        # [略过] 是就记下来。
                         rust_listener_procs.append(proc)
+                    # 提前启动的情况：管道要交给控制器，由控制器去等。
                     if prelaunch_dp_schedulers:
+                        # 记下进程号和管道。
                         prelaunched_schedulers[pp_rank, tp_rank] = (proc.pid, reader)
+                        # 主进程用不到写端，关掉自己手里的这一份。
                         writer.close()
                     else:
+                        # 普通情况：留着读端，稍后自己等。
                         scheduler_pipe_readers.append(reader)
 
+        # 先复制一份，因为下面可能把控制器也插进 scheduler_procs。
         local_scheduler_procs = list(scheduler_procs)
         # 第 3 段：[略过] DP > 1 时启动控制器，阶段 11 再看。
         # 此时主进程只等控制器这一根管道，由控制器去等它手下的调度器。
         if use_dp_controller:
+            # 给控制器单独配一根单向管道。
             # Launch the data parallel controller
             reader, writer = mp.Pipe(duplex=False)
+            # 从此只等控制器，它会等齐所有调度器后再汇报。
             scheduler_pipe_readers = [reader]
+            # 创建控制器进程。
             proc = mp.Process(
+                # 控制器的入口函数。
                 target=run_data_parallel_controller_process,
+                # 用关键字参数传递，避免顺序弄错。
                 kwargs=dict(
+                    # 启动参数。
                     server_args=server_args,
+                    # 通信地址。
                     port_args=port_args,
+                    # 控制器用它汇报就绪。
                     pipe_writer=writer,
+                    # 控制器要用它去启动各调度器。
                     run_scheduler_process_func=run_scheduler_process_func,
+                    # 已经提前启动好的调度器；空字典时传 None。
                     prelaunched_schedulers=prelaunched_schedulers or None,
                 ),
             )
             try:
+                # 启动控制器。
                 proc.start()
             finally:
+                # 不管成功与否，主进程都不再需要这些管道，逐个关掉。
                 for _, init_pipe in prelaunched_schedulers.values():
+                    # 控制器进程手里还有自己的一份，不受影响。
                     init_pipe.close()
+            # 把控制器放到最前面。
             scheduler_procs.insert(0, proc)
 
+        # 收集进程号，关闭引擎时按它来清理。
         all_child_pids = [proc.pid for proc in scheduler_procs]
+        # 先放空列表，等 wait_for_ready 执行后才会填上内容。
+        # [坑] 外面拿到的是同一个列表对象，所以填充后外面也能看到。
         scheduler_infos = []
 
         # 第 4 段：准备好"等待"用的函数，交给调用者择机执行。
         # [坑] 这里只是定义，没有执行。调用者会先去启动 detokenizer、初始化分词器，
         #      最后才来等。加载模型最慢，这样其他准备工作就和它同时进行了。
         def wait_for_ready():
+            # 逐根管道等待，全部就绪才返回。
             infos = _wait_for_scheduler_ready(scheduler_pipe_readers, scheduler_procs)
+            # [略过] KV 事件的来源信息，要把各调度器的合并到第一份里。
             if any("kv_event_sources" in info for info in infos):
+                # 按 dp_rank 排好序，放进第一份。
                 # Both gRPC entrypoints consume the first scheduler info. Keep
                 # the sources from every local scheduler, not just the first.
                 infos[0]["kv_event_sources"] = sorted(
                     (
+                        # 取出每一条来源，
                         source
+                        # 遍历每个调度器的信息，
                         for info in infos
+                        # 没有这一项就当作空列表。
                         for source in info.get("kv_event_sources", [])
                     ),
+                    # 按副本编号排序。
                     key=lambda source: source["dp_rank"],
                 )
+            # [略过] PP 时每段只知道自己的 L3 缓存布局，这里合并成完整的一份。
             # Each PP stage reports only its own L3 pools; give every info the merged layout.
             merge_scheduler_info_layouts(infos)
+            # 填充外面那个列表。用 extend 而不是重新赋值，才能让外面看到。
             scheduler_infos.extend(infos)
+            # 控制器自己启动的调度器，主进程还不知道它们的进程号。
             if use_dp_controller and not prelaunch_dp_schedulers:
+                # 遍历汇报的信息，
                 for info in infos:
+                    # 里面带有进程号的话，
                     if SCHEDULER_PIDS_ARG in info:
+                        # 就补进清理名单。
                         all_child_pids.extend(info[SCHEDULER_PIDS_ARG])
 
         # 等所有调度器退出。例如多机部署时，非 0 号机器没有 HTTP 服务，就靠它守着子进程。
         def block_until_scheduler_exits():
+            # 默认不需要额外的看门狗。
             watchdog = None
+            # [略过] 提前启动模式下的非 0 号机器：主流程不会建看门狗，这里自己建一个。
             if prelaunch_dp_schedulers and get_parallel().node_rank > 0:
+                # 盯住所有调度器。
                 watchdog = SubprocessWatchdog(scheduler_procs)
+                # 开始监视。
                 watchdog.start()
             try:
+                # 逐个等待进程结束。正常服务期间会一直停在第一个。
                 for proc in scheduler_procs:
+                    # 阻塞，直到这个进程退出。
                     proc.join()
                     logger.error(
                         f"Scheduler or DataParallelController {proc.pid} "
                         f"terminated with {proc.exitcode}"
                     )
             finally:
+                # 如果建过看门狗，
                 if watchdog is not None:
+                    # 就把它停掉。
                     watchdog.stop()
 
+        # 返回两样东西：启动结果，以及进程列表。
         return (
             SchedulerInitResult(
+                # 此刻还是空的，就绪后才有内容。
                 scheduler_infos=scheduler_infos,
+                # 所有子进程号。
                 all_child_pids=all_child_pids,
+                # 上面定义的等待函数，由调用者择机执行。
                 wait_for_ready=wait_for_ready,
+                # 上面定义的"等到退出"函数。
                 block_until_scheduler_exits=block_until_scheduler_exits,
+                # 本进程直接启动的调度器。
                 scheduler_procs=local_scheduler_procs,
+                # [略过] 带 Rust 监听端口的进程。
                 rust_listener_procs=rust_listener_procs,
             ),
+            # 完整的进程列表（可能含控制器），给看门狗用。
             scheduler_procs,
         )
 
@@ -1181,45 +1371,76 @@ class Engine(EngineScoreMixin, EngineBase):
 
         Returns (processes, names) for SubprocessWatchdog.
         """
+        # 收集启动的进程。
         processes: List[mp.Process] = []
+        # 每个进程的名字，看门狗报错时显示。
         names: List[str] = []
 
+        # 默认情况：只启动一个。
         if get_serving().detokenizer_worker_num <= 1:
+            # 创建进程对象。
             proc = mp.Process(
+                # 入口函数，默认是 run_detokenizer_process。
                 target=run_detokenizer_process_func,
+                # 传入启动参数和通信地址。
                 args=(server_args, port_args),
             )
+            # 启动。
             proc.start()
+            # 记下进程。
             processes.append(proc)
+            # 记下名字。
             names.append("detokenizer")
+            # 默认情况到此结束。
             return processes, names
 
+        # [略过] 以下是多个反分词进程。先记住原来的地址，之后留给路由进程用。
         router_ipc_name = port_args.detokenizer_ipc_name
+        # 每个反分词进程自己的地址。
         worker_ipc_names: List[str] = []
         try:
+            # 逐个启动。
             for i in range(get_serving().detokenizer_worker_num):
+                # 生成一个临时文件名，当作它专用的地址。
                 worker_ipc = f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
+                # 临时改掉地址，让即将启动的子进程监听自己的地址。
                 port_args.detokenizer_ipc_name = worker_ipc
+                # 创建进程对象。
                 proc = mp.Process(
+                    # 入口函数与单进程时相同。
                     target=run_detokenizer_process_func,
+                    # 此时 port_args 里已经是它专用的地址。
                     args=(server_args, port_args),
                 )
+                # 启动。参数在这一刻就传给了子进程，之后再改地址不影响它。
                 proc.start()
+                # 记下进程。
                 processes.append(proc)
+                # 名字里带上编号。
                 names.append(f"detokenizer_{i}")
+                # 记下地址，路由进程要用。
                 worker_ipc_names.append(worker_ipc)
         finally:
+            # 不管成功与否，都把地址改回原样。
             port_args.detokenizer_ipc_name = router_ipc_name
 
+        # 最后启动路由进程：收下调度器的输出，再分给各个反分词进程。
         router_proc = mp.Process(
+            # 路由进程的入口。
             target=run_multi_detokenizer_router_process,
+            # 告诉它有哪些反分词进程。
             args=(worker_ipc_names, server_args, port_args),
+            # 是否统计指标。
             kwargs={"enable_metrics": get_observability().enable_metrics},
         )
+        # 启动。
         router_proc.start()
+        # 一起交给看门狗。
         processes.append(router_proc)
+        # 它的名字。
         names.append("detokenizer_router")
 
+        # 返回进程和名字。
         return processes, names
 
     @staticmethod
@@ -1287,11 +1508,17 @@ class Engine(EngineScoreMixin, EngineBase):
     @classmethod
     def _launch_subprocesses(
         cls,
+        # 启动参数。
         server_args: ServerArgs,
+        # 怎样创建分词管理器，可替换。
         init_tokenizer_manager_func: Callable,
+        # 调度器子进程执行什么，可替换。
         run_scheduler_process_func: Callable,
+        # 反分词子进程执行什么，可替换。
         run_detokenizer_process_func: Callable,
+        # 通信地址，一般不传，由这里自动分配。
         port_args: Optional[PortArgs] = None,
+        # [略过] 只有 Ray 部署才用。
         placement_group=None,
     ) -> Tuple[
         TokenizerManager,
@@ -1305,37 +1532,47 @@ class Engine(EngineScoreMixin, EngineBase):
         Returns:
             Tuple of (tokenizer_manager, template_manager, port_args, scheduler_init_result, subprocess_watchdog, weight_cache_daemon_procs).
         """
+        # 记下开始时间，最后用来算启动总耗时。
         startup_tic = time.perf_counter()
 
         # 第 1 段：把配置定下来。
         # server_args 里是用户的原始输入，很多项是 None；resolve_once 会按显卡、模型等
         # 情况补上默认值。
+        # 设置日志格式和级别。
         # Configure global environment
         configure_logger(server_args)
+        # 补全参数。例如没指定显存比例时，按显卡大小算一个。只会执行一次。
         server_args.resolve_once()
 
+        # 设置环境变量等全局选项，要在子进程启动前设好，子进程才能继承。
         _set_envs_and_config(server_args)
 
+        # 确保插件已经加载，加载过就直接返回。
         # Defensive: ensure plugins loaded (may already be loaded by
         # Engine.__init__ or CLI entry).
         load_plugins()
 
+        # 检查参数是否合理、有没有冲突。
+        # [坑] 必须在 publish 之前，因为它还可能修改参数，发布后就不许改了。
         # Not read-only: the LoRA checks normalize adapter paths through late
         # resolution, which a published config refuses. Hence before publish --
         # and before the parser detection below, which consumes the "auto"
         # sentinel: a record rejected here has to stay retryable.
         server_args.check_server_args()
 
+        # 把值为 auto 的解析器配置，换成从模型模板猜出的具体名字。
         # Architecture defaults and template auto-detection must run before
         # publication; plugins may register parsers used by either path.
         resolve_auto_parsers(server_args)
 
         # [状态] publish 之后，本进程里都能用 get_schedule()、get_parallel() 等读配置。
         #        子进程有自己的内存，看不到这里的结果，所以启动后要各自再 publish 一次。
+        # 先备份当前的全局配置，下面启动失败时可以还原。
         # This publish replaces whatever was published before it, so the
         # rollback below restores that rather than clearing the process: a
         # caller that catches the launch error still has the context it had.
         context_before_publish = snapshot_context()
+        # 发布配置。本进程的角色是 tokenizer。
         publish(server_args, role="tokenizer")
 
         # 第 2 段：分配通信地址。
@@ -1344,7 +1581,9 @@ class Engine(EngineScoreMixin, EngineBase):
         # the validation stage writes through late resolution, which refuses a
         # record that is already published.
         try:
+            # [略过] 只在 Rust 服务模式下检查预热选项。
             _check_rust_server_warmups()
+            # 调用者没给地址，就自己分配。
             # Allocate ports for inter-process communications
             if port_args is None:
                 # 给每条通信链路起一个地址。默认是本机的 ipc:// 文件，不占网络端口；
@@ -1354,191 +1593,291 @@ class Engine(EngineScoreMixin, EngineBase):
             logger.info(f"server_args={_server_args_for_logging(server_args)}")
 
             # [略过] 从别的实例直接拉取权重时才用。
+            # 默认不启动这个服务。
             # Start the engine info bootstrap server if per-rank info is needed.
             engine_info_bootstrap_server = None
+            # 两个条件都满足才启动：
             if (
+                # 开启了"让别的实例从我这里拉权重"，
                 get_model().remote_instance_weight_loader_start_seed_via_transfer_engine
+                # 并且是 0 号机器。
                 and get_parallel().node_rank == 0
             ):
+                # 用户指定的端口。
                 bootstrap_port = get_model().engine_info_bootstrap_port
+                # 端口被占用就直接报错，不要等到后面才失败。
                 if not is_port_available(bootstrap_port):
+                    # 提示每个实例要用不同的端口。
                     raise RuntimeError(
                         f"engine_info_bootstrap_port {bootstrap_port} is already in use. "
                         f"When running multiple instances on the same node, each instance must use a "
                         f"different --engine-info-bootstrap-port."
                     )
+                # 启动服务。
                 engine_info_bootstrap_server = EngineInfoBootstrapServer(
+                    # 监听的地址和端口。
                     host=get_serving().host, port=bootstrap_port
                 )
 
             # [略过] 权重缓存守护进程，默认不开。
+            # 默认为空。
             # Launch daemons (daemon mode only). The handles travel back to the
             # Engine that spawned them; shutdown() reaps from there.
             weight_cache_daemon_procs: List = []
+            # 用户选择了 daemon 模式才启动。
             if get_model().weight_cache_mode == "daemon":
+                # 启动守护进程，返回它们的句柄。
                 weight_cache_daemon_procs = cls._launch_weight_cache_daemons(
                     server_args
                 )
+        # 上面任何一步失败，包括用户按 Ctrl+C。
         except BaseException:
+            # 还原之前的配置。
             restore_context(context_before_publish)
+            # 再把异常抛出去，让调用者知道失败了。
             raise
 
         # 第 3 段：启动调度器。这一步很快返回，模型在子进程里慢慢加载。
+        # 只有真的传了 placement_group 才加上它，兼容旧的子类写法。
         # Launch scheduler processes
         # Passed only when there is one: this hook is an override point, and a
         # subclass written against the three-argument signature must keep working.
         launch_kwargs = (
             {"placement_group": placement_group} if placement_group is not None else {}
         )
+        # 启动所有调度器进程，立刻返回。
         scheduler_init_result, scheduler_procs = cls._launch_scheduler_processes(
+            # 传入参数、地址和入口函数。
             server_args, port_args, run_scheduler_process_func, **launch_kwargs
         )
+        # 把这个服务挂到结果上，关闭引擎时一起关。
         scheduler_init_result.engine_info_bootstrap_server = (
             engine_info_bootstrap_server
         )
 
         # [略过] 弹性专家并行的备份功能。
+        # 两个条件都满足才需要：
         if (
+            # 开启了专家备份，
             get_exec().moe.enable_elastic_expert_backup
+            # 并且开启了弹性专家并行。
             and get_exec().moe.elastic_ep_backend is not None
         ):
+            # 启动备份管理器。
             run_expert_backup_manager(server_args, port_args)
 
         # [略过] 多机部署时，非 0 号机器走这里：只跑调度器，不跑分词和 HTTP 服务。
+        # node_rank 是机器编号，单机时为 0，不会进来。
         if get_parallel().node_rank >= 1:
+            # 这里就等模型加载完，因为没有别的事可做。
             # Non-zero-rank nodes do not run tokenizer processes.
             scheduler_init_result.wait_for_ready()
 
             try:
+                # 可选：启动一个只提供服务信息的 gRPC 端口。
                 scheduler_init_result.grpc_server = start_follower_grpc_server(
+                    # 内容来自第一个调度器汇报的信息。
                     server_args, scheduler_init_result.scheduler_infos[0]
                 )
+            # 启动失败就要清理，否则 GPU 会被一直占着。
             except BaseException:
+                # 逐个处理调度器进程。
                 # Engine.__init__ has not received these handles yet. Do not
                 # leave GPU workers behind if binding the metadata port fails.
                 for proc in scheduler_procs or []:
+                    # 连同它的子进程一起杀掉。
                     kill_process_tree(proc.pid, wait_timeout=60)
+                # 权重缓存进程也关掉。
                 cls._terminate_weight_cache_daemons(weight_cache_daemon_procs)
+                # 继续抛出异常。
                 raise
 
+            # 环境变量设成不阻塞时，马上返回，让用户自己的程序继续运行。
             if not envs.SGLANG_BLOCK_NONZERO_RANK_CHILDREN.get():
+                # 没有分词管理器、模板管理器和看门狗，对应位置都是 None。
                 # When using `Engine` as a Python API, we don't want to block here.
                 return (
+                    # 分词管理器：无。
                     None,
+                    # 模板管理器：无。
                     None,
+                    # 通信地址。
                     port_args,
+                    # 调度器启动结果。
                     scheduler_init_result,
+                    # 看门狗：无。
                     None,
+                    # 权重缓存进程。
                     weight_cache_daemon_procs,
                 )
 
+            # 接管 SIGTERM 信号，需要两个条件：
             # With a local Rust listener, `_block_until_follower_schedulers_exit`
             # relays SIGTERM to it instead. Install before the health server
             # starts, so a ready follower always handles SIGTERM.
             if (
+                # 当前是主线程（Python 只允许主线程设置信号处理），
                 threading.current_thread() is threading.main_thread()
+                # 并且没有 Rust 监听进程（有的话由它处理）。
                 and not scheduler_init_result.rust_listener_procs
             ):
+                # 收到 SIGTERM 时先不退出，等 0 号机器通知再一起停。
                 signal.signal(signal.SIGTERM, cls._handle_follower_sigterm)
 
+            # 判断健康检查端口是否已被 Rust 服务占用。
             # A node-local Rust listener owns the health endpoints when present.
             rust_server_owns_base_port = (
+                # 开启了 Rust 服务，并且本机确实有它的监听进程。
                 envs.SGLANG_RUST_SERVER.get() and node_hosts_rust_server()
             )
             try:
+                # 没被占用，就自己开一个简单的健康检查服务。
                 if not rust_server_owns_base_port:
+                    # 它只回答"我还活着"，不处理生成请求。
                     launch_dummy_health_check_server(
+                        # 监听地址。
                         get_serving().host,
+                        # 监听端口。
                         get_serving().port,
+                        # 是否附带指标。
                         get_observability().enable_metrics,
                     )
+                # 停在这里，直到调度器退出。
                 _block_until_follower_schedulers_exit(
+                    # 启动结果，里面有等待函数。
                     scheduler_init_result,
+                    # 要等待的进程。
                     scheduler_procs,
+                    # 实例编号，用来区分同一台机器上的多个引擎。
                     port_args.instance_id,
+                    # 由谁提供健康检查。
                     rust_server_owns_base_port,
                 )
             finally:
+                # 退出前关掉 gRPC 服务。
                 scheduler_init_result.stop_grpc_server()
+            # 返回值的含义与上面相同。
             return (
+                # 分词管理器：无。
                 None,
+                # 模板管理器：无。
                 None,
+                # 通信地址。
                 port_args,
+                # 调度器启动结果。
                 scheduler_init_result,
+                # 看门狗：无。
                 None,
+                # 权重缓存进程。
                 weight_cache_daemon_procs,
             )
 
         # [略过] 用 Rust 实现的服务入口，默认不开，直接往下看。
+        # 默认为 False，不会进来。
         # The embedded Rust server (started inside the rank-0 scheduler) owns
         # the API server, tokenization, and detokenization. In that mode we do
         # not start the Python detokenizer subprocess(es) or tokenizer manager.
         # Do not use RayEngine with the Rust server, as it is not supported.
         if envs.SGLANG_RUST_SERVER.get():
+            # 启动 PD 分离用的 KV 引导服务。
             # In place of the tokenizer manager, which starts the KV bootstrap
             # server in Python mode.
             scheduler_init_result.kv_bootstrap_server = (
+                # 不是 PD 分离就什么也不启动。
                 start_disagg_service_for_rust_server()
             )
+            # 等模型加载完。
             scheduler_init_result.wait_for_ready()
+            # 记录启动耗时。
             cls._set_startup_time(
+                # 写到哪里、从哪里取、从什么时候开始算。
                 _rust_server_startup_time_sink(), scheduler_init_result, startup_tic
             )
+            # 要监视的进程。
             # Set up subprocess liveness watchdog to detect crashes
             processes = list(scheduler_procs or [])
+            # 对应的名字。
             names = [f"scheduler_{i}" for i in range(len(processes))]
+            # 创建看门狗。
             subprocess_watchdog = SubprocessWatchdog(
+                # 进程和名字一一对应。
                 processes=processes, process_names=names
             )
+            # 开始监视。
             subprocess_watchdog.start()
+            # 收到崩溃信号时，先等 Rust 服务把现场数据写完再退出。
             cls._wait_for_rust_crash_dumps_on_sigquit(
+                # 需要用到的三个对象。
                 server_args, scheduler_init_result, subprocess_watchdog
             )
 
+            # 这种模式没有 Python 的分词和模板管理器。
             return (
+                # 分词管理器：无。
                 None,
+                # 模板管理器：无。
                 None,
+                # 通信地址。
                 port_args,
+                # 调度器启动结果。
                 scheduler_init_result,
+                # 看门狗。
                 subprocess_watchdog,
+                # 权重缓存进程：无。
                 None,
             )
 
         # 第 4 段：趁模型还在加载，启动反分词进程。
+        # 启动后立刻返回，得到进程和名字。
         # Launch detokenizer process(es) — optionally fronted by a router when
         # detokenizer_worker_num > 1.
         detoken_procs, detoken_names = cls._launch_detokenizer_subprocesses(
+            # 启动参数。
             server_args=server_args,
+            # 通信地址。
             port_args=port_args,
+            # 子进程执行的函数。
             run_detokenizer_process_func=run_detokenizer_process_func,
         )
+        # 把它们的进程号也加进清理名单。
         for p in detoken_procs:
+            # 关闭引擎时会按这个名单逐个清理。
             scheduler_init_result.all_child_pids.append(p.pid)
 
         # 第 5 段：TokenizerManager 不是新进程，它就在当前进程里。
         # [略过] tokenizer_worker_num > 1 时有多个分词进程，这里只放一个路由器。
+        # 默认只有一个分词进程。
         # Init tokenizer manager first, as the bootstrap server is initialized here
         if get_serving().tokenizer_worker_num == 1:
+            # 直接在本进程里创建，默认调用 init_tokenizer_manager。
             tokenizer_manager, template_manager = init_tokenizer_manager_func(
+                # 传入参数和地址。
                 server_args, port_args
             )
         else:
+            # 多个分词进程时，本进程只当转发器。
             # Launch multi-tokenizer router
             tokenizer_manager = MultiTokenizerRouter(server_args, port_args)
+            # 模板由各个分词进程自己加载。
             template_manager = None
 
         # 第 6 段：真正等模型加载完。任何一个调度器启动失败，这里都会抛异常。
+        # 标记是否全部成功，finally 里要用。
         startup_complete = False
         try:
+            # 在这里等到所有调度器都就绪。
             # Wait for the model to finish loading
             scheduler_init_result.wait_for_ready()
 
+            # 记录启动耗时。
             cls._set_startup_time(
+                # 从函数开头的 startup_tic 算起。
                 tokenizer_manager.set_startup_time, scheduler_init_result, startup_tic
             )
 
             # 最大输入长度要等 KV 池建好才知道，所以由调度器汇报回来。
             # 主进程只在多模态等少数路径用它；普通文本请求是否过长，由调度器用它来检查。
+            # 从第一个调度器的信息里取出最大输入长度。
             # Get back some info from scheduler to tokenizer_manager
             tokenizer_manager.max_req_input_len = scheduler_init_result.scheduler_infos[
                 0
@@ -1546,27 +1885,44 @@ class Engine(EngineScoreMixin, EngineBase):
 
             # 第 7 段：启动看门狗，盯着各个子进程。
             # 没有它，子进程崩溃后主进程会一直傻等结果。
+            # 调度器进程列表。Ray 部署时是 None，用 or [] 避免报错。
             # Set up subprocess liveness watchdog to detect crashes
             # Note: RayEngine returns scheduler_procs=None as it uses Ray actors instead of mp.Process
             processes = list(scheduler_procs or [])
+            # 起名：scheduler_0、scheduler_1……
             names = [f"scheduler_{i}" for i in range(len(processes))]
+            # 再加上反分词进程。
             processes.extend(detoken_procs)
+            # 以及它们的名字。
             names.extend(detoken_names)
+            # 创建看门狗。
             subprocess_watchdog = SubprocessWatchdog(
+                # 进程和名字一一对应。
                 processes=processes, process_names=names
             )
+            # 开始监视。
             subprocess_watchdog.start()
+            # 走到这里才算真正启动成功。
             startup_complete = True
         finally:
+            # 没成功，并且分词管理器已经建好了，
             if not startup_complete and isinstance(tokenizer_manager, TokenizerManager):
+                # 就释放它占用的显存传输资源（多模态用）。
                 tokenizer_manager.cuda_vmm_feature_transport.shutdown()
 
+        # 启动完成，把所有对象交给 Engine.__init__。
         return (
+            # 分词管理器。
             tokenizer_manager,
+            # 模板管理器。
             template_manager,
+            # 通信地址。
             port_args,
+            # 调度器启动结果。
             scheduler_init_result,
+            # 看门狗。
             subprocess_watchdog,
+            # 权重缓存进程，默认是空列表。
             weight_cache_daemon_procs,
         )
 
@@ -2173,9 +2529,13 @@ def _set_envs_and_config(server_args: ServerArgs):
         gc.set_threshold(*gc_threshold)
 
 
+# 【干什么】为启动时死掉的调度器生成一条说得清楚的错误信息。
 def _scheduler_died_error(rank: int, proc) -> RuntimeError:
     """Build a descriptive error for a scheduler process that died during init."""
+    # 等进程彻底结束，这样才能拿到退出码。最多等 10 秒。
     proc.join(timeout=10)
+    # 注意这里是返回异常对象，由调用者负责抛出。
+    # 退出码 -9 通常是内存不足，被系统强行杀掉。
     return RuntimeError(
         f"Rank {rank} scheduler died during initialization "
         f"(exit code: {proc.exitcode}). "
@@ -2197,26 +2557,41 @@ def _wait_for_scheduler_ready(
     Uses poll() with timeout instead of blocking recv(), so that child process
     death (e.g. OOM SIGKILL) is detected promptly instead of hanging forever.
     """
+    # 收集每个进程汇报的信息。
     scheduler_infos = []
+    # 逐根管道等。先等谁都一样，因为反正要全部等齐。
     for i in range(len(scheduler_pipe_readers)):
+        # 反复查看，直到这一根有消息。
         while True:
+            # 最多等 5 秒。有消息返回 True，超时返回 False。
             if scheduler_pipe_readers[i].poll(timeout=5.0):
                 try:
+                    # 读出子进程发来的字典。
                     data = scheduler_pipe_readers[i].recv()
+                # 管道被关闭却没有消息，说明子进程已经死了。
                 except EOFError:
+                    # 抛出带退出码的错误。
                     raise _scheduler_died_error(i, scheduler_procs[i])
+                # 收到了消息，但内容不是"就绪"。
                 if data["status"] != "ready":
+                    # 具体原因在子进程自己的日志里。
                     raise RuntimeError(
                         "Initialization failed. Please see the error messages above."
                     )
+                # 成功，保存信息。
                 scheduler_infos.append(data)
+                # 跳出 while，去等下一根管道。
                 break
 
+            # 走到这里说明等了 5 秒还没消息，检查所有进程，不只是当前这个。
             # Poll timed out — check all processes for early death
             for j in range(len(scheduler_procs)):
+                # 发现有进程已经死了，
                 if not scheduler_procs[j].is_alive():
+                    # 立刻报错，不再傻等。
                     raise _scheduler_died_error(j, scheduler_procs[j])
 
+    # 全部就绪。
     return scheduler_infos
 
 
@@ -2241,22 +2616,38 @@ def _calculate_rank_ranges(node_rank: int) -> Tuple[range, range, int, int]:
         - pp_size_per_node: number of PP ranks per node.
         - tp_size_per_node: number of TP ranks per node.
     """
+    # 读取并行相关的配置。
     parallel = get_parallel()
+    # 总共有几台机器。
     nnodes = parallel.nnodes
+    # 每台机器负责几段流水线，至少 1 段。
+    # [例] pp_size=4，2 台机器 → 每台 2 段。
     pp_size_per_node = max(parallel.pp_size // nnodes, 1)
+    # 反过来，一段流水线要用几台机器，至少 1 台。
+    # [例] pp_size=1，2 台机器 → 一段跨 2 台。
     nnodes_per_pp_rank = max(nnodes // parallel.pp_size, 1)
+    # 本机负责的流水线段编号范围。
     pp_rank_range = range(
+        # 起点：前面的机器已经占了多少段。
         pp_size_per_node * (node_rank // nnodes_per_pp_rank),
+        # 终点：再加上本机的段数。
         pp_size_per_node * (node_rank // nnodes_per_pp_rank + 1),
     )
 
+    # 一个 TP 组跨几台机器，与上面的数相同。
     nnodes_per_tp_group = nnodes_per_pp_rank
+    # 每台机器分到几张卡。
+    # [例] tp_size=8，跨 2 台 → 每台 4 张。
     tp_size_per_node = parallel.tp_size // nnodes_per_tp_group
+    # 本机负责的 tp_rank 范围。
     tp_rank_range = range(
+        # 起点：本机是组里的第几台，前面的机器占了多少。
         tp_size_per_node * (node_rank % nnodes_per_tp_group),
+        # 终点：再加上本机的卡数。
         tp_size_per_node * (node_rank % nnodes_per_tp_group + 1),
     )
 
+    # 返回两个范围，以及每台机器的段数和卡数。
     return pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node
 
 
