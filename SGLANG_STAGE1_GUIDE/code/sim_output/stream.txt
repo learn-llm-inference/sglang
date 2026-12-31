@@ -1,0 +1,31 @@
+▶    0.00s  主进程	启动 pid=2140
+▶   10.83s  主进程	导入完成，调用 Engine()
+▶   21.76s  反分词	进程启动 pid=2184
+▶   24.69s  调度器	进程启动 pid=2183，开始创建 Scheduler
+▶   33.95s  调度器	已报告准备好，进入事件循环
+▶   33.96s  主进程	Engine() 返回，可以接待用户了
+▶   33.96s  说明	剧本：[262, 269, 121, 264] 会解码成 '你好吗'
+▶   33.96s  主进程	发出 TokenizedGenerateReqInput rid=A
+▶   33.96s  调度器	收到 TokenizedGenerateReqInput rid=A id=[257, 258, 260]
+▶   33.96s  调度器	跑模型 prefill 这一批=['A']
+▶   34.01s  调度器	发出 BatchTokenIDOutput rids=['A']
+▶   34.01s  调度器	跑模型 decode  这一批=['A']
+▶   34.01s  反分词	rid=A 新 id=[262] -> 新文字='你'
+▶   34.02s  主进程	handle_loop 收到 BatchStrOutput ['A']
+▶   34.02s  用户	A 看到 '你'
+▶   34.07s  调度器	发出 BatchTokenIDOutput rids=['A']
+▶   34.07s  反分词	rid=A 新 id=[269] -> 新文字=''
+▶   34.07s  调度器	跑模型 decode  这一批=['A']
+▶   34.07s  主进程	handle_loop 收到 BatchStrOutput ['A']
+▶   34.07s  用户	A 看到 '你'
+▶   34.12s  调度器	发出 BatchTokenIDOutput rids=['A']
+▶   34.12s  反分词	rid=A 新 id=[121] -> 新文字='好'
+▶   34.12s  调度器	跑模型 decode  这一批=['A']
+▶   34.12s  主进程	handle_loop 收到 BatchStrOutput ['A']
+▶   34.12s  用户	A 看到 '你好'
+▶   34.17s  调度器	发出 BatchTokenIDOutput rids=['A']
+▶   34.17s  反分词	rid=A 新 id=[264] -> 新文字='吗'
+▶   34.17s  主进程	handle_loop 收到 BatchStrOutput ['A']
+▶   34.17s  用户	A 看到 '你好吗'  结束原因=length
+▶   34.18s  主进程	已关闭
+（主进程退出码：0）

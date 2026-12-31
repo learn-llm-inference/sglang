@@ -1,0 +1,20 @@
+▶    0.00s  主进程	启动 pid=2147
+▶   10.87s  主进程	导入完成，调用 Engine()
+▶   22.50s  反分词	进程启动 pid=2203
+▶   24.53s  调度器	进程启动 pid=2202，开始创建 Scheduler
+▶   27.98s  调度器	已报告准备好，进入事件循环
+▶   27.98s  主进程	Engine() 返回，可以接待用户了
+▶   27.99s  主进程	发出 TokenizedGenerateReqInput rid=A
+▶   27.99s  调度器	收到 TokenizedGenerateReqInput rid=A id=[257, 258, 260]
+▶   30.59s  调度器	发出 BatchTokenIDOutput rids=['A']
+▶   30.59s  反分词	rid=A 新 id=共 50 个 -> 新文字='你好吗你好吗你好吗你好吗你好吗你好吗你好吗你好吗你好吗你好吗你好吗你好吗你'
+▶   30.59s  主进程	handle_loop 收到 BatchStrOutput ['A']
+▶   33.18s  调度器	发出 BatchTokenIDOutput rids=['A']
+▶   33.19s  反分词	rid=A 新 id=共 50 个 -> 新文字='好吗你好吗你好吗你好吗你好吗你好吗你好吗你好吗你好吗你好吗你好吗你好吗你好吗'
+▶   33.19s  主进程	handle_loop 收到 BatchStrOutput ['A']
+▶   34.22s  调度器	发出 BatchTokenIDOutput rids=['A']
+▶   34.22s  反分词	rid=A 新 id=共 20 个 -> 新文字='你好吗你好吗你好吗你好吗你好吗'
+▶   34.22s  主进程	handle_loop 收到 BatchStrOutput ['A']
+▶   34.22s  用户	A 收到完整结果，共 120 个 token
+▶   34.32s  主进程	已关闭
+（主进程退出码：0）

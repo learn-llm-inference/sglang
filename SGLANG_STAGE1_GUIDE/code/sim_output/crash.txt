@@ -1,0 +1,28 @@
+▶    0.00s  主进程	启动 pid=2174
+▶   11.94s  主进程	导入完成，调用 Engine()
+▶   22.12s  反分词	进程启动 pid=2237
+▶   24.43s  调度器	进程启动 pid=2236，开始创建 Scheduler
+▶   33.52s  调度器	已报告准备好，进入事件循环
+▶   33.53s  主进程	Engine() 返回，可以接待用户了
+▶   33.53s  主进程	发出 TokenizedGenerateReqInput rid=A
+▶   33.53s  调度器	收到 TokenizedGenerateReqInput rid=A id=[257, 258, 260]
+▶   33.54s  调度器	跑模型 prefill 这一批=['A']
+▶   33.59s  调度器	发出 BatchTokenIDOutput rids=['A']
+▶   33.59s  调度器	跑模型 decode  这一批=['A']
+▶   33.59s  反分词	rid=A 新 id=[262] -> 新文字='你'
+▶   33.59s  主进程	handle_loop 收到 BatchStrOutput ['A']
+▶   33.59s  用户	A 看到 '你'
+▶   33.64s  调度器	发出 BatchTokenIDOutput rids=['A']
+▶   33.64s  反分词	rid=A 新 id=[269] -> 新文字=''
+▶   33.64s  调度器	跑模型 decode  这一批=['A']
+▶   33.64s  主进程	handle_loop 收到 BatchStrOutput ['A']
+▶   33.64s  用户	A 看到 '你'
+▶   33.69s  调度器	发出 BatchTokenIDOutput rids=['A']
+▶   33.69s  反分词	rid=A 新 id=[121] -> 新文字='好'
+▶   33.69s  调度器	跑模型 decode  这一批=['A']
+▶   33.69s  主进程	handle_loop 收到 BatchStrOutput ['A']
+▶   33.69s  用户	A 看到 '你好'
+▶   33.70s  用户	执行 kill -9 2236（调度器）
+[2026-12-31 07:58:35] Subprocess scheduler_0 (pid=2236) crashed with exit code -9. Triggering SIGQUIT for cleanup...
+[2026-12-31 07:58:35] SIGQUIT received. signum=None, frame=None. It usually means one child failed.
+（主进程退出码：-9）

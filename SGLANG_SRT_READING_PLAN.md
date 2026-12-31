@@ -161,6 +161,8 @@ flowchart TD
 
 ## 阶段 1:进程怎么启动,请求怎么流动
 
+> 配套教程（Jupyter 笔记本，含讲解、练习和模拟运行）：[SGLANG_STAGE1_GUIDE](SGLANG_STAGE1_GUIDE/README.md)
+
 **目标**:能说清一个 HTTP 请求经过哪些进程、每一跳传的是什么对象。
 
 **必读约 680 行**
